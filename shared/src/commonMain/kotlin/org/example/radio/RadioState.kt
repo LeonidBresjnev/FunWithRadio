@@ -1,0 +1,25 @@
+package org.example.radio
+
+data class RadioState(
+    val isRunning: Boolean = false,
+    val isStarting: Boolean = false,
+    val frequencyMHz: Double = 99.5,
+    val modulation: RadioModulation = RadioModulation.WIDE_FM,
+    val volume: Int = 50,
+    val audioBandwidthKHz: Double = 15.0,
+    val backendName: String = "Simulated receiver",
+    val statusMessage: String = "Stopped",
+    val spectrum: SpectrumSnapshot? = null,
+    val bandSpectrum: BandSpectrumSnapshot? = null,
+    val isScanningBand: Boolean = false,
+    val dabServices: List<DabService> = emptyList(),
+    val dabChannelId: String? = null,
+    val dabEnsembleName: String? = null,
+    val selectedDabServiceId: String? = null,
+    val dabNowPlaying: String? = null,
+    val rds: RdsMetadata? = null,
+    val isScanningDab: Boolean = false,
+    val emergencyWatchEnabled: Boolean = false,
+    val emergencyWatchAvailable: Boolean = false,
+    val emergencyChannelActive: Boolean = false,
+)
