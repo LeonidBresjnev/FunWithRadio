@@ -147,10 +147,16 @@ internal class RadioViewModel(
             return
         }
         dabReceiver.stop()
+        val mod = defaultModulationForFrequency(clampedFrequency)
+        val audioBw = defaultAudioBandwidthForFrequency(clampedFrequency)
+        val dev = defaultFrequencyDeviationForFrequency(clampedFrequency)
+        val rfBw = defaultRfBandwidthForFrequency(clampedFrequency)
         update {
             receiver.tune(clampedFrequency)
-            receiver.setModulation(defaultModulationForFrequency(clampedFrequency))
-            receiver.setAudioBandwidth(defaultAudioBandwidthForFrequency(clampedFrequency))
+            receiver.setModulation(mod)
+            receiver.setAudioBandwidth(audioBw)
+            receiver.setFrequencyDeviation(dev)
+            receiver.setRfBandwidth(rfBw)
         }
     }
 
@@ -317,7 +323,18 @@ internal class RadioViewModel(
         emergencyWatchJob?.cancel()
         emergencyWatchJob = null
         receiver.setEmergencyWatchEnabled(false)
-        update { receiver.setModulation(modulation) }
+        update {
+            receiver.setModulation(modulation)
+            if (modulation == RadioModulation.WIDE_FM) {
+                receiver.setFrequencyDeviation(75.0)
+                receiver.setRfBandwidth(200.0)
+                receiver.setAudioBandwidth(15.0)
+            } else if (modulation == RadioModulation.NARROW_FM) {
+                receiver.setFrequencyDeviation(5.0)
+                receiver.setRfBandwidth(15.0)
+                receiver.setAudioBandwidth(3.0)
+            }
+        }
     }
 
     override fun setVolume(volume: Int) {
@@ -486,6 +503,72 @@ internal class RadioViewModel(
         if (closed || state.value.modulation == RadioModulation.DAB_PLUS || !bandwidthKHz.isFinite()) return
         update {
             receiver.setAudioBandwidth(bandwidthKHz.coerceIn(MIN_AUDIO_BANDWIDTH_KHZ, MAX_AUDIO_BANDWIDTH_KHZ))
+        }
+    }
+
+    override fun setRfBandwidth(bandwidthKHz: Double) {
+        enqueueBackend { setRfBandwidthNow(bandwidthKHz) }
+    }
+
+    private fun setRfBandwidthNow(bandwidthKHz: Double) {
+        if (closed || state.value.modulation == RadioModulation.DAB_PLUS || !bandwidthKHz.isFinite()) return
+        val clamped = if (bandwidthKHz <= 0.0) 0.0 else bandwidthKHz.coerceIn(MIN_RF_BANDWIDTH_KHZ, MAX_RF_BANDWIDTH_KHZ)
+        update {
+            receiver.setRfBandwidth(clamped)
+        }
+        mutableState.value = state.value.copy(isAutoRfBandwidthEnabled = (bandwidthKHz <= 0.0))
+    }
+
+    override fun setFrequencyDeviation(deviationKHz: Double) {
+        enqueueBackend { setFrequencyDeviationNow(deviationKHz) }
+    }
+
+    private fun setFrequencyDeviationNow(deviationKHz: Double) {
+        if (closed || state.value.modulation == RadioModulation.DAB_PLUS || !deviationKHz.isFinite()) return
+        val clamped = deviationKHz.coerceIn(MIN_FREQUENCY_DEVIATION_KHZ, MAX_FREQUENCY_DEVIATION_KHZ)
+        update {
+            receiver.setFrequencyDeviation(clamped)
+        }
+        mutableState.value = state.value.copy(isAutoDeviationEnabled = false)
+    }
+
+    override fun setAutoDeviationEnabled(enabled: Boolean) {
+        enqueueBackend {
+            if (closed || state.value.modulation == RadioModulation.DAB_PLUS) return@enqueueBackend
+            mutableState.value = state.value.copy(isAutoDeviationEnabled = enabled)
+            if (enabled) applyRecommendedDeviationNow()
+        }
+    }
+
+    override fun setAutoRfBandwidthEnabled(enabled: Boolean) {
+        enqueueBackend {
+            if (closed || state.value.modulation == RadioModulation.DAB_PLUS) return@enqueueBackend
+            mutableState.value = state.value.copy(isAutoRfBandwidthEnabled = enabled)
+            if (enabled) applyRecommendedRfBandwidthNow()
+        }
+    }
+
+    override fun applyRecommendedDeviation() {
+        enqueueBackend { applyRecommendedDeviationNow() }
+    }
+
+    private fun applyRecommendedDeviationNow() {
+        if (closed || state.value.modulation == RadioModulation.DAB_PLUS) return
+        val recommended = defaultFrequencyDeviationForFrequency(state.value.frequencyMHz)
+        update {
+            receiver.setFrequencyDeviation(recommended)
+        }
+    }
+
+    override fun applyRecommendedRfBandwidth() {
+        enqueueBackend { applyRecommendedRfBandwidthNow() }
+    }
+
+    private fun applyRecommendedRfBandwidthNow() {
+        if (closed || state.value.modulation == RadioModulation.DAB_PLUS) return
+        val recommended = defaultRfBandwidthForFrequency(state.value.frequencyMHz)
+        update {
+            receiver.setRfBandwidth(recommended)
         }
     }
 

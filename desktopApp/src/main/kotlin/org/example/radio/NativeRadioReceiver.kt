@@ -11,7 +11,7 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     override fun snapshot(): RadioState {
         ensureOpen()
         val values = nativeSnapshot(handle).split('|')
-        check(values.size == 11) { "Unexpected native receiver state" }
+        check(values.size == 13) { "Unexpected native receiver state: found ${values.size} items instead of 13" }
         val running = values[0].toBooleanStrict()
         return RadioState(
             isRunning = running,
@@ -20,11 +20,13 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
             backendName = values[3],
             statusMessage = values[4],
             audioBandwidthKHz = values[5].toDouble(),
-            modulation = RadioModulation.fromNativeCode(values[6].toInt()),
-            emergencyWatchEnabled = values[7].toBooleanStrict(),
-            emergencyWatchAvailable = values[8].toBooleanStrict(),
-            emergencyChannelActive = values[9].toBooleanStrict(),
-            rds = if (running) parseRds(values[10]) else null,
+            rfBandwidthKHz = values[6].toDouble(),
+            frequencyDeviationKHz = values[7].toDouble(),
+            modulation = RadioModulation.fromNativeCode(values[8].toInt()),
+            emergencyWatchEnabled = values[9].toBooleanStrict(),
+            emergencyWatchAvailable = values[10].toBooleanStrict(),
+            emergencyChannelActive = values[11].toBooleanStrict(),
+            rds = if (running) parseRds(values[12]) else null,
         )
     }
 
@@ -66,6 +68,18 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     override fun setAudioBandwidth(bandwidthKHz: Double) {
         ensureOpen()
         nativeSetAudioBandwidth(handle, bandwidthKHz)
+    }
+
+    @Synchronized
+    override fun setRfBandwidth(bandwidthKHz: Double) {
+        ensureOpen()
+        nativeSetRfBandwidth(handle, bandwidthKHz)
+    }
+
+    @Synchronized
+    override fun setFrequencyDeviation(deviationKHz: Double) {
+        ensureOpen()
+        nativeSetFrequencyDeviation(handle, deviationKHz)
     }
 
     @Synchronized
@@ -152,6 +166,8 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     private external fun nativeTune(handle: Long, frequencyMHz: Double)
     private external fun nativeSetModulation(handle: Long, modulation: Int)
     private external fun nativeSetAudioBandwidth(handle: Long, bandwidthKHz: Double)
+    private external fun nativeSetRfBandwidth(handle: Long, bandwidthKHz: Double)
+    private external fun nativeSetFrequencyDeviation(handle: Long, deviationKHz: Double)
     private external fun nativeSetVolume(handle: Long, volume: Int)
     private external fun nativeSetEmergencyWatchEnabled(handle: Long, enabled: Boolean): Boolean
     private external fun nativeProbeEmergencyChannel(handle: Long, resumePrevious: Boolean): Boolean

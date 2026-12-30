@@ -82,6 +82,32 @@ void RadioReceiver::setAudioBandwidthKHz(double bandwidthKHz) {
     notifyObservers();
 }
 
+void RadioReceiver::setRfBandwidthKHz(double bandwidthKHz) {
+    if (!std::isfinite(bandwidthKHz)) {
+        return;
+    }
+    const double clamped = (bandwidthKHz <= 0.0) ? 0.0 : std::clamp(bandwidthKHz, 5.0, 250.0);
+    if (state_.rfBandwidthKHz == clamped) {
+        return;
+    }
+
+    state_.rfBandwidthKHz = clamped;
+    notifyObservers();
+}
+
+void RadioReceiver::setFrequencyDeviationKHz(double deviationKHz) {
+    if (!std::isfinite(deviationKHz)) {
+        return;
+    }
+    const double clamped = std::clamp(deviationKHz, 1.0, 100.0);
+    if (state_.frequencyDeviationKHz == clamped) {
+        return;
+    }
+
+    state_.frequencyDeviationKHz = clamped;
+    notifyObservers();
+}
+
 void RadioReceiver::setHardwareStatus(bool running, std::string statusMessage) {
     if (state_.running == running && state_.statusMessage == statusMessage) {
         return;

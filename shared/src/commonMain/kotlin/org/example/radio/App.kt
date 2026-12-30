@@ -9,6 +9,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -23,8 +28,18 @@ fun App(controller: RadioController) {
     val isAnalogueMode = !isDabMode
     var frequencyInput by remember { mutableStateOf(state.frequencyMHz.toString()) }
     var frequencyInputEdited by remember { mutableStateOf(false) }
-    var bandwidthInput by remember { mutableStateOf(audioBandwidthLabel(state.audioBandwidthKHz)) }
-    var bandwidthInputEdited by remember { mutableStateOf(false) }
+    var audioBandwidthInput by remember { mutableStateOf(audioBandwidthLabel(state.audioBandwidthKHz)) }
+    var audioBandwidthInputEdited by remember { mutableStateOf(false) }
+    var audioBandwidthSliderValue by remember { mutableStateOf(state.audioBandwidthKHz.toFloat()) }
+
+    var rfBandwidthInput by remember { mutableStateOf(audioBandwidthLabel(state.rfBandwidthKHz)) }
+    var rfBandwidthInputEdited by remember { mutableStateOf(false) }
+    var rfBandwidthSliderValue by remember { mutableStateOf(state.rfBandwidthKHz.toFloat()) }
+
+    var deviationInput by remember { mutableStateOf(audioBandwidthLabel(state.frequencyDeviationKHz)) }
+    var deviationInputEdited by remember { mutableStateOf(false) }
+    var deviationSliderValue by remember { mutableStateOf(state.frequencyDeviationKHz.toFloat()) }
+
     var volumeSliderValue by remember { mutableStateOf(state.volume.toFloat()) }
     var frequencySliderValue by remember { mutableStateOf(state.frequencyMHz.toFloat()) }
     var dabChannelMenuExpanded by remember { mutableStateOf(false) }
@@ -36,7 +51,18 @@ fun App(controller: RadioController) {
     }
 
     LaunchedEffect(state.audioBandwidthKHz) {
-        if (!bandwidthInputEdited) bandwidthInput = audioBandwidthLabel(state.audioBandwidthKHz)
+        if (!audioBandwidthInputEdited) audioBandwidthInput = audioBandwidthLabel(state.audioBandwidthKHz)
+        audioBandwidthSliderValue = state.audioBandwidthKHz.toFloat()
+    }
+
+    LaunchedEffect(state.rfBandwidthKHz) {
+        if (!rfBandwidthInputEdited) rfBandwidthInput = audioBandwidthLabel(state.rfBandwidthKHz)
+        rfBandwidthSliderValue = state.rfBandwidthKHz.toFloat()
+    }
+
+    LaunchedEffect(state.frequencyDeviationKHz) {
+        if (!deviationInputEdited) deviationInput = audioBandwidthLabel(state.frequencyDeviationKHz)
+        deviationSliderValue = state.frequencyDeviationKHz.toFloat()
     }
 
     LaunchedEffect(state.volume) {
@@ -142,6 +168,14 @@ fun App(controller: RadioController) {
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val enteredFrequency = parseDecimalInput(frequencyInput)
+                val submitFrequency = {
+                    enteredFrequency?.let {
+                        controller.tuneFrequency(it)
+                        frequencyInputEdited = false
+                        frequencyInput = controller.state.value.frequencyMHz.toString()
+                    }
+                }
                 OutlinedTextField(
                     value = frequencyInput,
                     onValueChange = {
@@ -150,17 +184,24 @@ fun App(controller: RadioController) {
                     },
                     label = { Text("Exact frequency (MHz)") },
                     singleLine = true,
-                    modifier = Modifier.weight(1f),
-                )
-                val enteredFrequency = parseDecimalInput(frequencyInput)
-                Button(
-                    onClick = {
-                        enteredFrequency?.let {
-                            controller.tuneFrequency(it)
-                            frequencyInputEdited = false
-                            frequencyInput = controller.state.value.frequencyMHz.toString()
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Decimal,
+                        imeAction = ImeAction.Done,
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onDone = { submitFrequency() }
+                    ),
+                    modifier = Modifier.weight(1f).onKeyEvent { keyEvent ->
+                        if (keyEvent.type == KeyEventType.KeyUp && (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)) {
+                            submitFrequency()
+                            true
+                        } else {
+                            false
                         }
                     },
+                )
+                Button(
+                    onClick = { submitFrequency() },
                     enabled = enteredFrequency != null && !state.isScanningBand,
                 ) {
                     Text("Tune")
@@ -459,44 +500,249 @@ fun App(controller: RadioController) {
             ) {
                 Text("Fine Tune to Peak")
             }
-            Text("Mono audio low-pass: ${audioBandwidthLabel(state.audioBandwidthKHz)} kHz")
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                OutlinedTextField(
-                    value = bandwidthInput,
-                    onValueChange = {
-                        bandwidthInput = it
-                        bandwidthInputEdited = true
-                    },
-                    label = { Text("Exact bandwidth (kHz)") },
-                    singleLine = true,
-                    enabled = isAnalogueMode,
-                    modifier = Modifier.weight(1f),
-                )
-                val enteredBandwidth = parseDecimalInput(bandwidthInput)
-                Button(
-                    onClick = {
-                        enteredBandwidth?.let {
-                            controller.setAudioBandwidth(it)
-                            bandwidthInputEdited = false
-                            bandwidthInput = audioBandwidthLabel(controller.state.value.audioBandwidthKHz)
+            Text("Filter & Bandwidth Controls", style = MaterialTheme.typography.titleSmall)
+
+            // --- 1. Audio Bandwidth (Post-Demodulation LPF) ---
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Audio Low-Pass Filter (Chebyshev)", style = MaterialTheme.typography.titleMedium)
+                    Text("Cutoff frequency for post-demodulation audio filtering at 48 kHz.")
+                    Text("Current Audio Bandwidth: ${audioBandwidthLabel(state.audioBandwidthKHz)} kHz")
+                    Slider(
+                        value = audioBandwidthSliderValue.coerceIn(MIN_AUDIO_BANDWIDTH_KHZ.toFloat(), MAX_AUDIO_BANDWIDTH_KHZ.toFloat()),
+                        onValueChange = { audioBandwidthSliderValue = it },
+                        onValueChangeFinished = { controller.setAudioBandwidth(audioBandwidthSliderValue.toDouble()) },
+                        valueRange = MIN_AUDIO_BANDWIDTH_KHZ.toFloat()..MAX_AUDIO_BANDWIDTH_KHZ.toFloat(),
+                        enabled = isAnalogueMode,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val enteredAudioBw = parseDecimalInput(audioBandwidthInput)
+                        val submitAudioBw = {
+                            enteredAudioBw?.let {
+                                controller.setAudioBandwidth(it)
+                                audioBandwidthInputEdited = false
+                                audioBandwidthInput = audioBandwidthLabel(controller.state.value.audioBandwidthKHz)
+                            }
                         }
-                    },
-                    enabled = isAnalogueMode && enteredBandwidth != null && !state.isScanningBand,
-                ) {
-                    Text("Apply")
+                        OutlinedTextField(
+                            value = audioBandwidthInput,
+                            onValueChange = {
+                                audioBandwidthInput = it
+                                audioBandwidthInputEdited = true
+                            },
+                            label = { Text("Audio cutoff (kHz)") },
+                            singleLine = true,
+                            enabled = isAnalogueMode,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Decimal,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = { submitAudioBw() }
+                            ),
+                            modifier = Modifier.weight(1f).onKeyEvent { keyEvent ->
+                                if (keyEvent.type == KeyEventType.KeyUp && (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)) {
+                                    submitAudioBw()
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                        )
+                        Button(
+                            onClick = { submitAudioBw() },
+                            enabled = isAnalogueMode && enteredAudioBw != null && !state.isScanningBand,
+                        ) {
+                            Text("Apply")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { controller.setAudioBandwidth(3.0) }, enabled = isAnalogueMode) {
+                            Text("3 kHz (NFM)")
+                        }
+                        Button(onClick = { controller.setAudioBandwidth(5.0) }, enabled = isAnalogueMode) {
+                            Text("5 kHz (AM)")
+                        }
+                        Button(onClick = { controller.setAudioBandwidth(15.0) }, enabled = isAnalogueMode) {
+                            Text("15 kHz (WFM)")
+                        }
+                        Button(
+                            onClick = controller::autoAudioBandwidth,
+                            enabled = isAnalogueMode && state.isRunning && !state.isScanningBand && spectrum != null,
+                        ) {
+                            Text("Auto")
+                        }
+                    }
                 }
             }
-            Text("Supported audio bandwidth: ${MIN_AUDIO_BANDWIDTH_KHZ}–${MAX_AUDIO_BANDWIDTH_KHZ} kHz")
-            Text("Auto chooses a narrower filter for a narrower measured signal.")
-            Button(
-                onClick = controller::autoAudioBandwidth,
-                enabled = isAnalogueMode && state.isRunning && !state.isScanningBand && spectrum != null,
-            ) {
-                Text("Auto Audio Bandwidth")
+
+            // --- 2. RF / IF Bandwidth (Pre-Demodulation Window) ---
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("RF / IF Pre-Demodulation Bandwidth", style = MaterialTheme.typography.titleMedium)
+                    Text("Filters raw IQ samples at 2.4 MHz before atan2 demodulation to reject adjacent channel noise.")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Band Recommended: ${audioBandwidthLabel(defaultRfBandwidthForFrequency(state.frequencyMHz))} kHz")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Auto Switch ", style = MaterialTheme.typography.bodySmall)
+                            Switch(
+                                checked = state.isAutoRfBandwidthEnabled,
+                                onCheckedChange = { controller.setAutoRfBandwidthEnabled(it) },
+                                enabled = isAnalogueMode,
+                            )
+                        }
+                    }
+                    Text("Current RF Bandwidth: ${if (state.rfBandwidthKHz <= 0.0) "Auto (Carson's Rule)" else "${audioBandwidthLabel(state.rfBandwidthKHz)} kHz"}")
+                    Slider(
+                        value = (if (rfBandwidthSliderValue <= 0f) 200f else rfBandwidthSliderValue).coerceIn(MIN_RF_BANDWIDTH_KHZ.toFloat(), MAX_RF_BANDWIDTH_KHZ.toFloat()),
+                        onValueChange = { rfBandwidthSliderValue = it },
+                        onValueChangeFinished = { controller.setRfBandwidth(rfBandwidthSliderValue.toDouble()) },
+                        valueRange = MIN_RF_BANDWIDTH_KHZ.toFloat()..MAX_RF_BANDWIDTH_KHZ.toFloat(),
+                        enabled = isAnalogueMode,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val enteredRfBw = parseDecimalInput(rfBandwidthInput)
+                        val submitRfBw = {
+                            enteredRfBw?.let {
+                                controller.setRfBandwidth(it)
+                                rfBandwidthInputEdited = false
+                                rfBandwidthInput = audioBandwidthLabel(controller.state.value.rfBandwidthKHz)
+                            }
+                        }
+                        OutlinedTextField(
+                            value = rfBandwidthInput,
+                            onValueChange = {
+                                rfBandwidthInput = it
+                                rfBandwidthInputEdited = true
+                            },
+                            label = { Text("RF window (kHz)") },
+                            singleLine = true,
+                            enabled = isAnalogueMode,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Decimal,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = { submitRfBw() }
+                            ),
+                            modifier = Modifier.weight(1f).onKeyEvent { keyEvent ->
+                                if (keyEvent.type == KeyEventType.KeyUp && (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)) {
+                                    submitRfBw()
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                        )
+                        Button(
+                            onClick = { submitRfBw() },
+                            enabled = isAnalogueMode && enteredRfBw != null && !state.isScanningBand,
+                        ) {
+                            Text("Apply")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = controller::applyRecommendedRfBandwidth, enabled = isAnalogueMode) {
+                            Text("Set Band Recommended (${audioBandwidthLabel(defaultRfBandwidthForFrequency(state.frequencyMHz))} kHz)")
+                        }
+                        Button(onClick = { controller.setRfBandwidth(0.0) }, enabled = isAnalogueMode) {
+                            Text("Auto (Carson)")
+                        }
+                    }
+                }
+            }
+
+            // --- 3. FM Frequency Deviation (Delta f) ---
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Frequency Deviation (\u0394f)", style = MaterialTheme.typography.titleMedium)
+                    Text("Maximum carrier frequency swing. Sets FM discriminator gain and calibrates audio volume.")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("Band Recommended: ${audioBandwidthLabel(defaultFrequencyDeviationForFrequency(state.frequencyMHz))} kHz")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Auto Switch ", style = MaterialTheme.typography.bodySmall)
+                            Switch(
+                                checked = state.isAutoDeviationEnabled,
+                                onCheckedChange = { controller.setAutoDeviationEnabled(it) },
+                                enabled = isAnalogueMode && state.modulation != RadioModulation.AM,
+                            )
+                        }
+                    }
+                    Text("Current Frequency Deviation: ${audioBandwidthLabel(state.frequencyDeviationKHz)} kHz")
+                    Slider(
+                        value = deviationSliderValue.coerceIn(MIN_FREQUENCY_DEVIATION_KHZ.toFloat(), MAX_FREQUENCY_DEVIATION_KHZ.toFloat()),
+                        onValueChange = { deviationSliderValue = it },
+                        onValueChangeFinished = { controller.setFrequencyDeviation(deviationSliderValue.toDouble()) },
+                        valueRange = MIN_FREQUENCY_DEVIATION_KHZ.toFloat()..MAX_FREQUENCY_DEVIATION_KHZ.toFloat(),
+                        enabled = isAnalogueMode && state.modulation != RadioModulation.AM,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val enteredDev = parseDecimalInput(deviationInput)
+                        val submitDev = {
+                            enteredDev?.let {
+                                controller.setFrequencyDeviation(it)
+                                deviationInputEdited = false
+                                deviationInput = audioBandwidthLabel(controller.state.value.frequencyDeviationKHz)
+                            }
+                        }
+                        OutlinedTextField(
+                            value = deviationInput,
+                            onValueChange = {
+                                deviationInput = it
+                                deviationInputEdited = true
+                            },
+                            label = { Text("Deviation (\u0394f kHz)") },
+                            singleLine = true,
+                            enabled = isAnalogueMode && state.modulation != RadioModulation.AM,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Decimal,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = { submitDev() }
+                            ),
+                            modifier = Modifier.weight(1f).onKeyEvent { keyEvent ->
+                                if (keyEvent.type == KeyEventType.KeyUp && (keyEvent.key == Key.Enter || keyEvent.key == Key.NumPadEnter)) {
+                                    submitDev()
+                                    true
+                                } else {
+                                    false
+                                }
+                            },
+                        )
+                        Button(
+                            onClick = { submitDev() },
+                            enabled = isAnalogueMode && state.modulation != RadioModulation.AM && enteredDev != null && !state.isScanningBand,
+                        ) {
+                            Text("Apply")
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = controller::applyRecommendedDeviation, enabled = isAnalogueMode && state.modulation != RadioModulation.AM) {
+                            Text("Set Band Recommended (${audioBandwidthLabel(defaultFrequencyDeviationForFrequency(state.frequencyMHz))} kHz)")
+                        }
+                    }
+                }
             }
 
             Text("Marine emergency priority — Channel 16 (156.800 MHz)", style = MaterialTheme.typography.titleSmall)

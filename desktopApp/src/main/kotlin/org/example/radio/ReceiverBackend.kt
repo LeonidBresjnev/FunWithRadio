@@ -10,6 +10,8 @@ internal interface ReceiverBackend {
     fun setEmergencyWatchEnabled(enabled: Boolean): Boolean
     fun probeEmergencyChannel(resumePrevious: Boolean): Boolean = false
     fun setAudioBandwidth(bandwidthKHz: Double)
+    fun setRfBandwidth(bandwidthKHz: Double)
+    fun setFrequencyDeviation(deviationKHz: Double)
     fun autoAudioBandwidth(): Double?
     fun fineTune(): Double?
     fun scanFullBand(): BandSpectrumSnapshot?

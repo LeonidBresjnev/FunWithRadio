@@ -8,6 +8,7 @@
 #include <thread>
 #include <vector>
 
+#include "ChebyshevFilter.h"
 #include "RdsDecoder.h"
 
 struct rtlsdr_dev;
@@ -38,6 +39,8 @@ public:
     void setModulation(int modulation);
     void setVolume(int volume);
     void setAudioBandwidthKHz(double bandwidthKHz);
+    void setRfBandwidthKHz(double bandwidthKHz);
+    void setFrequencyDeviationKHz(double deviationKHz);
     double autoAudioBandwidthKHz(double frequencyMHz) const;
     double audioBandwidthKHz() const;
     void stop();
@@ -93,6 +96,8 @@ private:
     std::atomic<int> volume_{50};
     std::atomic<int> modulation_{0};
     std::atomic<float> audioBandwidthKHz_{15.0f};
+    std::atomic<float> rfBandwidthKHz_{200.0f};
+    std::atomic<float> frequencyDeviationKHz_{75.0f};
     std::atomic<unsigned long long> audioFilterGeneration_{0};
     std::atomic<double> centerFrequencyMHz_{99.5};
     std::atomic<unsigned long long> spectrumGeneration_{0};
@@ -119,10 +124,9 @@ private:
     float dcQ_ = 0.0f;
     float previousI_ = 0.0f;
     float previousQ_ = 0.0f;
-    float filter1_ = 0.0f;
-    float filter2_ = 0.0f;
-    float filter3_ = 0.0f;
-    float filter4_ = 0.0f;
+    BiquadSection rfFilterI_;
+    BiquadSection rfFilterQ_;
+    ChebyshevLowPassFilter audioChebyshevFilter_;
     float deemphasis_ = 0.0f;
     float envelopeDc_ = 0.0f;
     float decimationSum_ = 0.0f;

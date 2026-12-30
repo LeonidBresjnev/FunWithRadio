@@ -62,12 +62,43 @@ class RadioViewModelTest {
         viewModel.setAudioBandwidth(1.0)
         assertEquals(MIN_AUDIO_BANDWIDTH_KHZ, viewModel.state.value.audioBandwidthKHz)
 
-        viewModel.setAudioBandwidth(22.0)
+        viewModel.setAudioBandwidth(100.0)
         assertEquals(MAX_AUDIO_BANDWIDTH_KHZ, viewModel.state.value.audioBandwidthKHz)
 
         viewModel.setAudioBandwidth(Double.NaN)
         viewModel.setAudioBandwidth(Double.POSITIVE_INFINITY)
         assertEquals(MAX_AUDIO_BANDWIDTH_KHZ, viewModel.state.value.audioBandwidthKHz)
+    }
+
+    @Test
+    fun manualRfBandwidthAcceptsValidInputsAndClamps() {
+        val viewModel = RadioViewModel(FakeReceiver())
+
+        viewModel.setRfBandwidth(15.0)
+        assertEquals(15.0, viewModel.state.value.rfBandwidthKHz)
+
+        viewModel.setRfBandwidth(0.0)
+        assertEquals(0.0, viewModel.state.value.rfBandwidthKHz)
+
+        viewModel.setRfBandwidth(1.0)
+        assertEquals(MIN_RF_BANDWIDTH_KHZ, viewModel.state.value.rfBandwidthKHz)
+
+        viewModel.setRfBandwidth(500.0)
+        assertEquals(MAX_RF_BANDWIDTH_KHZ, viewModel.state.value.rfBandwidthKHz)
+    }
+
+    @Test
+    fun manualFrequencyDeviationAcceptsValidInputsAndClamps() {
+        val viewModel = RadioViewModel(FakeReceiver())
+
+        viewModel.setFrequencyDeviation(5.0)
+        assertEquals(5.0, viewModel.state.value.frequencyDeviationKHz)
+
+        viewModel.setFrequencyDeviation(0.5)
+        assertEquals(MIN_FREQUENCY_DEVIATION_KHZ, viewModel.state.value.frequencyDeviationKHz)
+
+        viewModel.setFrequencyDeviation(150.0)
+        assertEquals(MAX_FREQUENCY_DEVIATION_KHZ, viewModel.state.value.frequencyDeviationKHz)
     }
 
     @Test
@@ -141,7 +172,8 @@ class RadioViewModelTest {
         assertEquals(15.0, viewModel.state.value.audioBandwidthKHz)
 
         viewModel.tuneFrequency(110.0)
-        assertEquals(15.0, viewModel.state.value.audioBandwidthKHz)
+        assertEquals(RadioModulation.AM, viewModel.state.value.modulation)
+        assertEquals(5.0, viewModel.state.value.audioBandwidthKHz)
     }
 
     @Test
@@ -668,6 +700,14 @@ class RadioViewModelTest {
 
         override fun setAudioBandwidth(bandwidthKHz: Double) {
             currentStateForTest = currentState.copy(audioBandwidthKHz = bandwidthKHz)
+        }
+
+        override fun setRfBandwidth(bandwidthKHz: Double) {
+            currentStateForTest = currentState.copy(rfBandwidthKHz = bandwidthKHz)
+        }
+
+        override fun setFrequencyDeviation(deviationKHz: Double) {
+            currentStateForTest = currentState.copy(frequencyDeviationKHz = deviationKHz)
         }
 
         override fun setVolume(volume: Int) {

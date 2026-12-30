@@ -52,6 +52,7 @@ struct ReceiverSession {
     double emergencyReturnFrequencyMHz = 0.0;
     int emergencyReturnModulation = 0;
     double emergencyReturnBandwidthKHz = 15.0;
+    double emergencyReturnRfBandwidthKHz = 200.0;
 };
 
 struct DabSession {
@@ -99,11 +100,13 @@ void syncEmergencyState(ReceiverSession& session) {
         session.receiver.tune(156.8);
         session.receiver.setModulation(2);
         session.receiver.setAudioBandwidthKHz(2.5);
+        session.receiver.setRfBandwidthKHz(15.0);
         session.receiver.setHardwareStatus(true, "Emergency watch: priority reception on 156.800 MHz");
     } else {
         session.receiver.tune(session.emergencyReturnFrequencyMHz);
         session.receiver.setModulation(session.emergencyReturnModulation);
         session.receiver.setAudioBandwidthKHz(session.emergencyReturnBandwidthKHz);
+        session.receiver.setRfBandwidthKHz(session.emergencyReturnRfBandwidthKHz);
         session.receiver.setHardwareStatus(true, "Emergency watch: restored the previous station");
     }
     session.emergencyChannelWasActive = active;
@@ -266,6 +269,7 @@ Java_org_example_radio_NativeRadioReceiver_nativeSetEmergencyWatchEnabled(JNIEnv
         session->emergencyReturnFrequencyMHz = state.frequencyMHz;
         session->emergencyReturnModulation = state.modulation;
         session->emergencyReturnBandwidthKHz = state.audioBandwidthKHz;
+        session->emergencyReturnRfBandwidthKHz = state.rfBandwidthKHz;
     }
     std::string error;
     if (!session->device.setEmergencyWatchEnabled(requested, error)) {
@@ -347,6 +351,36 @@ Java_org_example_radio_NativeRadioReceiver_nativeSetAudioBandwidth(JNIEnv*, jobj
     }
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_org_example_radio_NativeRadioReceiver_nativeSetRfBandwidth(JNIEnv*, jobject, jlong handle, jdouble bandwidthKHz) {
+    if (ReceiverSession* session = sessionFrom(handle)) {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        std::string emergencyError;
+        if (!session->device.setEmergencyWatchEnabled(false, emergencyError)) {
+            session->receiver.setHardwareStatus(session->receiver.state().running, emergencyError);
+            return;
+        }
+        syncEmergencyState(*session);
+        session->receiver.setRfBandwidthKHz(bandwidthKHz);
+        session->device.setRfBandwidthKHz(session->receiver.state().rfBandwidthKHz);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_example_radio_NativeRadioReceiver_nativeSetFrequencyDeviation(JNIEnv*, jobject, jlong handle, jdouble deviationKHz) {
+    if (ReceiverSession* session = sessionFrom(handle)) {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        std::string emergencyError;
+        if (!session->device.setEmergencyWatchEnabled(false, emergencyError)) {
+            session->receiver.setHardwareStatus(session->receiver.state().running, emergencyError);
+            return;
+        }
+        syncEmergencyState(*session);
+        session->receiver.setFrequencyDeviationKHz(deviationKHz);
+        session->device.setFrequencyDeviationKHz(session->receiver.state().frequencyDeviationKHz);
+    }
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_example_radio_NativeRadioReceiver_nativeSnapshot(JNIEnv* environment, jobject, jlong handle) {
     ReceiverSession* session = sessionFrom(handle);
@@ -372,6 +406,8 @@ Java_org_example_radio_NativeRadioReceiver_nativeSnapshot(JNIEnv* environment, j
              << '|' << state.backendName
              << '|' << state.statusMessage
              << '|' << state.audioBandwidthKHz
+             << '|' << state.rfBandwidthKHz
+             << '|' << state.frequencyDeviationKHz
              << '|' << state.modulation;
     const radio::EmergencyWatchState emergency = session->device.emergencyWatchState();
     snapshot << '|' << (emergency.enabled ? "true" : "false")

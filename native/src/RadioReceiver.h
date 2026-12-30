@@ -10,6 +10,8 @@ struct ReceiverState {
     double frequencyMHz = 99.5;
     int volume = 50;
     double audioBandwidthKHz = 15.0;
+    double rfBandwidthKHz = 200.0;
+    double frequencyDeviationKHz = 75.0;
     int modulation = 0;
     std::string backendName = "NESDR SMArt v5 (RTL-SDR)";
     std::string statusMessage = "Ready to start RTL-SDR";
@@ -31,6 +33,8 @@ public:
     void setVolume(int volume);
     void setModulation(int modulation);
     void setAudioBandwidthKHz(double bandwidthKHz);
+    void setRfBandwidthKHz(double bandwidthKHz);
+    void setFrequencyDeviationKHz(double deviationKHz);
     void setHardwareStatus(bool running, std::string statusMessage);
 
     const ReceiverState& state() const;

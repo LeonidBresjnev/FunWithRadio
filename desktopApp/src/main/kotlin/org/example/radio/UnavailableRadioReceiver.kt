@@ -10,6 +10,8 @@ internal class UnavailableRadioReceiver(private val reason: String) : ReceiverBa
     override fun tune(frequencyMHz: Double) = Unit
     override fun setModulation(modulation: RadioModulation) = Unit
     override fun setAudioBandwidth(bandwidthKHz: Double) = Unit
+    override fun setRfBandwidth(bandwidthKHz: Double) = Unit
+    override fun setFrequencyDeviation(deviationKHz: Double) = Unit
     override fun setVolume(volume: Int) = Unit
     override fun setEmergencyWatchEnabled(enabled: Boolean) = false
     override fun probeEmergencyChannel(resumePrevious: Boolean) = false
