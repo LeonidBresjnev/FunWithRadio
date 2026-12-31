@@ -416,8 +416,38 @@ Java_org_example_radio_NativeRadioReceiver_nativeSnapshot(JNIEnv* environment, j
              << '|';
     std::string rdsText = session->device.rdsText();
     std::replace(rdsText.begin(), rdsText.end(), '|', ' ');
-    snapshot << (rdsText.empty() ? "-" : rdsText);
+    snapshot << (rdsText.empty() ? "-" : rdsText) << '|';
+    std::string aisText = session->device.aisText();
+    std::replace(aisText.begin(), aisText.end(), '|', '/');
+    snapshot << (aisText.empty() ? "-" : aisText) << '|'
+             << (session->device.isAudioFilterBypassed() ? "true" : "false") << '|'
+             << std::fixed << std::setprecision(1) << session->device.tunerGainDb() << '|'
+             << session->device.directSamplingMode();
     return newJavaString(environment, snapshot.str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_example_radio_NativeRadioReceiver_nativeSetDirectSamplingMode(JNIEnv*, jobject, jlong handle, jint mode) {
+    if (ReceiverSession* session = sessionFrom(handle)) {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        session->device.setDirectSamplingMode(mode);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_example_radio_NativeRadioReceiver_nativeSetTunerGain(JNIEnv*, jobject, jlong handle, jdouble gainDb) {
+    if (ReceiverSession* session = sessionFrom(handle)) {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        session->device.setTunerGainDb(gainDb);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_example_radio_NativeRadioReceiver_nativeSetAudioFilterBypassed(JNIEnv*, jobject, jlong handle, jboolean bypassed) {
+    if (ReceiverSession* session = sessionFrom(handle)) {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        session->device.setAudioFilterBypassed(bypassed == JNI_TRUE);
+    }
 }
 
 extern "C" JNIEXPORT jstring JNICALL
@@ -495,7 +525,7 @@ Java_org_example_radio_NativeRadioReceiver_nativeAutoAudioBandwidth(JNIEnv*, job
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_example_radio_NativeRadioReceiver_nativeScanFullBand(JNIEnv* environment, jobject, jlong handle,
-                                                               jlong scanToken) {
+                                                               jlong scanToken, jdouble startMHz, jdouble endMHz) {
     ReceiverSession* session = sessionFrom(handle);
     if (session == nullptr) return environment->NewStringUTF("");
 
@@ -508,7 +538,7 @@ Java_org_example_radio_NativeRadioReceiver_nativeScanFullBand(JNIEnv* environmen
     const auto scanGeneration = static_cast<std::uint64_t>(scanToken);
     if (session->bandScanGeneration.load() != scanGeneration) return environment->NewStringUTF("");
     const bool ready = !temporaryCapture || session->device.start(state.frequencyMHz, state.volume, error, false);
-    const bool success = ready && session->device.scanFullBand(powerDb, error, session->bandScanGeneration,
+    const bool success = ready && session->device.scanFullBand(startMHz, endMHz, powerDb, error, session->bandScanGeneration,
                                                                scanGeneration, session->bandScanProgress);
     if (temporaryCapture && ready) session->device.stop();
     if (!success) {
@@ -521,16 +551,13 @@ Java_org_example_radio_NativeRadioReceiver_nativeScanFullBand(JNIEnv* environmen
         session->receiver.setHardwareStatus(session->device.captureActive(), status);
         return environment->NewStringUTF("");
     }
-
-    session->receiver.setHardwareStatus(session->device.captureActive(), temporaryCapture ?
-        "80-240 MHz scan complete; playback stopped" : "80-240 MHz scan complete; reception restored");
-    std::ostringstream encoded;
-    encoded << std::fixed << std::setprecision(1);
-    for (std::size_t index = 0; index < powerDb.size(); ++index) {
-        if (index != 0) encoded << ',';
-        encoded << powerDb[index];
+    std::ostringstream result;
+    result << std::fixed << std::setprecision(6) << startMHz << ';' << endMHz << ';';
+    for (size_t index = 0; index < powerDb.size(); ++index) {
+        if (index > 0) result << ',';
+        result << std::fixed << std::setprecision(2) << powerDb[index];
     }
-    return environment->NewStringUTF(encoded.str().c_str());
+    return newJavaString(environment, result.str());
 }
 
 extern "C" JNIEXPORT jlong JNICALL

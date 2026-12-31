@@ -9,7 +9,9 @@
 #include <vector>
 
 #include "ChebyshevFilter.h"
+#include "NfmIqDecimator.h"
 #include "RdsDecoder.h"
+#include "AisDecoder.h"
 
 struct rtlsdr_dev;
 
@@ -38,7 +40,13 @@ public:
     bool setFrequency(double frequencyMHz, std::string& error);
     void setModulation(int modulation);
     void setVolume(int volume);
+    void setTunerGainDb(double gainDb);
+    double tunerGainDb() const;
+    void setDirectSamplingMode(int mode);
+    int directSamplingMode() const;
     void setAudioBandwidthKHz(double bandwidthKHz);
+    void setAudioFilterBypassed(bool bypassed) { isAudioFilterBypassed_.store(bypassed, std::memory_order_release); }
+    bool isAudioFilterBypassed() const { return isAudioFilterBypassed_.load(std::memory_order_acquire); }
     void setRfBandwidthKHz(double bandwidthKHz);
     void setFrequencyDeviationKHz(double deviationKHz);
     double autoAudioBandwidthKHz(double frequencyMHz) const;
@@ -48,9 +56,11 @@ public:
     bool takeCaptureError(std::string& error);
     bool captureActive() const;
     std::string rdsText() const;
+    std::string aisText() const;
     bool spectrumSnapshot(SpectrumSnapshot& snapshot) const;
     bool findNearestPeak(double frequencyMHz, double& peakFrequencyMHz) const;
-    bool scanFullBand(std::vector<float>& powerDb, std::string& error,
+    bool scanFullBand(double startFrequencyMHz, double endFrequencyMHz,
+                      std::vector<float>& powerDb, std::string& error,
                       const std::atomic<std::uint64_t>& scanGeneration, std::uint64_t expectedGeneration,
                       std::atomic<int>& progressPercent);
     bool setEmergencyWatchEnabled(bool enabled, std::string& error);
@@ -83,6 +93,8 @@ private:
     int (*setCenterFrequency_)(::rtlsdr_dev*, unsigned int) = nullptr;
     int (*setSampleRate_)(::rtlsdr_dev*, unsigned int) = nullptr;
     int (*setTunerGainMode_)(::rtlsdr_dev*, int) = nullptr;
+    int (*setTunerGain_)(::rtlsdr_dev*, int) = nullptr;
+    int (*setDirectSampling_)(::rtlsdr_dev*, int) = nullptr;
     int (*resetBuffer_)(::rtlsdr_dev*) = nullptr;
     ReadAsync readAsync_ = nullptr;
     int (*cancelAsync_)(::rtlsdr_dev*) = nullptr;
@@ -94,11 +106,15 @@ private:
     std::atomic<unsigned int> scanDiscardBuffers_{0};
     std::atomic<std::uint64_t> scanSampleGeneration_{0};
     std::atomic<int> volume_{50};
+    std::atomic<int> tunerGainTenthsDb_{250};
+    std::atomic<int> directSamplingMode_{0};
     std::atomic<int> modulation_{0};
     std::atomic<float> audioBandwidthKHz_{15.0f};
+    std::atomic<bool> isAudioFilterBypassed_{false};
     std::atomic<float> rfBandwidthKHz_{200.0f};
     std::atomic<float> frequencyDeviationKHz_{75.0f};
     std::atomic<unsigned long long> audioFilterGeneration_{0};
+    std::atomic<unsigned long long> aisResetGeneration_{0};
     std::atomic<double> centerFrequencyMHz_{99.5};
     std::atomic<unsigned long long> spectrumGeneration_{0};
     std::atomic<bool> emergencyWatchEnabled_{false};
@@ -131,9 +147,12 @@ private:
     float envelopeDc_ = 0.0f;
     float decimationSum_ = 0.0f;
     unsigned int decimationCount_ = 0;
+    NfmIqDecimator nfmDecimator_;
     unsigned long long audioFilterGenerationSeen_ = 0;
+    unsigned long long aisResetGenerationSeen_ = 0;
     bool hasPreviousIq_ = false;
     RdsDecoder rdsDecoder_;
+    AisDecoder aisDecoder_;
 };
 
 }

@@ -106,6 +106,10 @@ add_executable(rds_test EXCLUDE_FROM_ALL tests/RdsTest.cpp src/RdsDecoder.cpp)
 target_include_directories(rds_test PRIVATE src)
 target_compile_features(rds_test PRIVATE cxx_std_17)
 
+add_executable(ais_test EXCLUDE_FROM_ALL tests/AisTest.cpp)
+target_include_directories(ais_test PRIVATE src)
+target_compile_features(ais_test PRIVATE cxx_std_17)
+
 add_library(radio_native SHARED
     src/JniBridge.cpp
     src/RdsDecoder.cpp

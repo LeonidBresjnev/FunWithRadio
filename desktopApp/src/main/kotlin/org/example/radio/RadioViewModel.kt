@@ -124,33 +124,29 @@ internal class RadioViewModel(
         } else {
             frequencyMHz.coerceIn(MIN_RECEIVER_FREQUENCY_MHZ, MAX_RECEIVER_FREQUENCY_MHZ)
         }
-        if (clampedFrequency > MAX_ANALOG_RECEIVER_FREQUENCY_MHZ) {
-            if (state.value.modulation == RadioModulation.DAB_PLUS || dabPrepared || state.value.isScanningDab) {
-                dabReceiver.stop()
-            }
-            update {
-                receiver.setRunning(false)
-                receiver.tune(MAX_ANALOG_RECEIVER_FREQUENCY_MHZ)
-            }
+        val mod = defaultModulationForFrequency(clampedFrequency)
+        if (mod == RadioModulation.DAB_PLUS) {
+            val dabChannel = dabChannelForFrequency(clampedFrequency)
             mutableState.value = state.value.copy(
                 frequencyMHz = clampedFrequency,
                 modulation = RadioModulation.DAB_PLUS,
-                statusMessage = dabChannelForFrequency(clampedFrequency)?.let { "DAB channel ${it.id} selected; discover services" }
+                dabChannelId = dabChannel?.id ?: state.value.dabChannelId ?: DEFAULT_DAB_CHANNEL_ID,
+                statusMessage = dabChannel?.let { "DAB channel ${it.id} selected; discover services" }
                     ?: "Choose a DAB channel centre, such as 220.352 MHz (11C)",
                 spectrum = null,
                 dabServices = emptyList(),
-                dabChannelId = dabChannelForFrequency(clampedFrequency)?.id,
                 dabEnsembleName = null,
                 selectedDabServiceId = null,
                 dabNowPlaying = null,
             )
             return
         }
+
         dabReceiver.stop()
-        val mod = defaultModulationForFrequency(clampedFrequency)
+        val current = state.value
         val audioBw = defaultAudioBandwidthForFrequency(clampedFrequency)
-        val dev = defaultFrequencyDeviationForFrequency(clampedFrequency)
-        val rfBw = defaultRfBandwidthForFrequency(clampedFrequency)
+        val dev = if (current.isAutoDeviationEnabled) defaultFrequencyDeviationForFrequency(clampedFrequency) else current.frequencyDeviationKHz
+        val rfBw = if (current.isAutoRfBandwidthEnabled) defaultRfBandwidthForFrequency(clampedFrequency) else current.rfBandwidthKHz
         update {
             receiver.tune(clampedFrequency)
             receiver.setModulation(mod)
@@ -301,7 +297,22 @@ internal class RadioViewModel(
 
     private fun selectDabChannelNow(channelId: String) {
         val channel = DAB_BAND_III_CHANNELS.firstOrNull { it.id == channelId } ?: return
-        tuneFrequencyNow(channel.centerFrequencyMHz)
+        emergencyWatchRequested = false
+        emergencyWatchJob?.cancel()
+        emergencyWatchJob = null
+        receiver.setEmergencyWatchEnabled(false)
+        receiver.setRunning(false)
+        mutableState.value = state.value.copy(
+            frequencyMHz = channel.centerFrequencyMHz,
+            modulation = RadioModulation.DAB_PLUS,
+            dabChannelId = channel.id,
+            statusMessage = "DAB channel ${channel.id} selected; discover services",
+            spectrum = null,
+            dabServices = emptyList(),
+            dabEnsembleName = null,
+            selectedDabServiceId = null,
+            dabNowPlaying = null,
+        )
     }
 
     override fun setModulation(modulation: RadioModulation) {
@@ -313,7 +324,22 @@ internal class RadioViewModel(
         if (modulation == RadioModulation.DAB_PLUS) {
             val channel = dabChannelForFrequency(state.value.frequencyMHz)
                 ?: DAB_BAND_III_CHANNELS.first { it.id == DEFAULT_DAB_CHANNEL_ID }
-            tuneFrequencyNow(channel.centerFrequencyMHz)
+            emergencyWatchRequested = false
+            emergencyWatchJob?.cancel()
+            emergencyWatchJob = null
+            receiver.setEmergencyWatchEnabled(false)
+            receiver.setRunning(false)
+            mutableState.value = state.value.copy(
+                frequencyMHz = channel.centerFrequencyMHz,
+                modulation = RadioModulation.DAB_PLUS,
+                dabChannelId = channel.id,
+                statusMessage = "DAB channel ${channel.id} selected; discover services",
+                spectrum = null,
+                dabServices = emptyList(),
+                dabEnsembleName = null,
+                selectedDabServiceId = null,
+                dabNowPlaying = null,
+            )
             return
         }
         if (state.value.modulation == RadioModulation.DAB_PLUS) {
@@ -352,6 +378,28 @@ internal class RadioViewModel(
         update { receiver.setVolume(boundedVolume) }
     }
 
+    override fun setTunerGain(gainDb: Double) {
+        enqueueBackend { setTunerGainNow(gainDb) }
+    }
+
+    private fun setTunerGainNow(gainDb: Double) {
+        if (closed || !gainDb.isFinite()) return
+        val clamped = gainDb.coerceIn(0.0, 50.0)
+        receiver.setTunerGain(clamped)
+        mutableState.value = state.value.copy(tunerGainDb = clamped)
+    }
+
+    override fun setDirectSamplingMode(mode: Int) {
+        enqueueBackend { setDirectSamplingModeNow(mode) }
+    }
+
+    private fun setDirectSamplingModeNow(mode: Int) {
+        if (closed) return
+        val clamped = mode.coerceIn(0, 2)
+        receiver.setDirectSamplingMode(clamped)
+        mutableState.value = state.value.copy(directSamplingMode = clamped)
+    }
+
     override fun setEmergencyWatchEnabled(enabled: Boolean) {
         enqueueBackend { setEmergencyWatchEnabledNow(enabled) }
     }
@@ -379,7 +427,7 @@ internal class RadioViewModel(
             } else {
                 emergencyWatchJob?.cancel()
                 emergencyWatchJob = null
-                mutableState.value = receiver.snapshot().copy(
+                mutableState.value = receiver.snapshot().withUiStateFrom(current).copy(
                     spectrum = current.spectrum,
                     bandSpectrum = current.bandSpectrum,
                     isScanningBand = current.isScanningBand,
@@ -456,7 +504,7 @@ internal class RadioViewModel(
             val snapshot = receiver.snapshot()
             if (!snapshot.emergencyChannelActive) break
             val current = state.value
-            mutableState.value = snapshot.copy(
+            mutableState.value = snapshot.withUiStateFrom(current).copy(
                 emergencyWatchEnabled = emergencyWatchRequested,
                 emergencyWatchAvailable = true,
                 bandSpectrum = current.bandSpectrum,
@@ -487,7 +535,7 @@ internal class RadioViewModel(
 
     private fun publishEmergencyReceiverSnapshot(previous: RadioState) {
         val snapshot = receiver.snapshot()
-        mutableState.value = snapshot.copy(
+        mutableState.value = snapshot.withUiStateFrom(previous).copy(
             emergencyWatchEnabled = emergencyWatchRequested || snapshot.emergencyWatchEnabled,
             emergencyWatchAvailable = snapshot.emergencyWatchAvailable || emergencyWatchRequested,
             bandSpectrum = previous.bandSpectrum,
@@ -503,6 +551,14 @@ internal class RadioViewModel(
         if (closed || state.value.modulation == RadioModulation.DAB_PLUS || !bandwidthKHz.isFinite()) return
         update {
             receiver.setAudioBandwidth(bandwidthKHz.coerceIn(MIN_AUDIO_BANDWIDTH_KHZ, MAX_AUDIO_BANDWIDTH_KHZ))
+        }
+    }
+
+    override fun setAudioFilterBypassed(bypassed: Boolean) {
+        enqueueBackend {
+            if (closed) return@enqueueBackend
+            receiver.setAudioFilterBypassed(bypassed)
+            mutableState.value = state.value.copy(isAudioFilterBypassed = bypassed)
         }
     }
 
@@ -564,6 +620,37 @@ internal class RadioViewModel(
         enqueueBackend { applyRecommendedRfBandwidthNow() }
     }
 
+    override fun applyAisPreset() {
+        enqueueBackend {
+            if (closed) return@enqueueBackend
+            receiver.setDirectSamplingMode(0)
+            receiver.tune(161.975)
+            receiver.setModulation(RadioModulation.NARROW_FM)
+            receiver.setVolume(0)
+            receiver.setTunerGain(42.0)
+            receiver.setAudioFilterBypassed(true)
+            receiver.setRfBandwidth(25.0)
+            receiver.setFrequencyDeviation(2.5)
+
+            val current = state.value
+            mutableState.value = current.copy(
+                frequencyMHz = 161.975,
+                modulation = RadioModulation.NARROW_FM,
+                volume = 0,
+                tunerGainDb = 42.0,
+                isAudioFilterBypassed = true,
+                rfBandwidthKHz = 25.0,
+                frequencyDeviationKHz = 2.5,
+                isAutoDeviationEnabled = false,
+                isAutoRfBandwidthEnabled = false,
+                directSamplingMode = 0,
+                scanMinMHz = 156.0,
+                scanMaxMHz = 162.025,
+                selectedSpectrumBandName = "Marine VHF & AIS",
+            )
+        }
+    }
+
     private fun applyRecommendedRfBandwidthNow() {
         if (closed || state.value.modulation == RadioModulation.DAB_PLUS) return
         val recommended = defaultRfBandwidthForFrequency(state.value.frequencyMHz)
@@ -581,7 +668,7 @@ internal class RadioViewModel(
         if (closed || current.modulation == RadioModulation.DAB_PLUS || !current.isRunning || current.isScanningBand || current.spectrum == null) return
         receiver.autoAudioBandwidth()
         val updated = receiver.snapshot()
-        mutableState.value = updated.copy(
+        mutableState.value = updated.withUiStateFrom(current).copy(
             emergencyWatchEnabled = emergencyWatchRequested || updated.emergencyWatchEnabled,
             emergencyWatchAvailable = updated.emergencyWatchAvailable || emergencyWatchRequested,
             spectrum = current.spectrum.takeIf {
@@ -618,7 +705,7 @@ internal class RadioViewModel(
         }
         val spectrum = receiver.spectrum()
         val updated = receiver.snapshot()
-        mutableState.value = updated.copy(
+        mutableState.value = updated.withUiStateFrom(current).copy(
             emergencyWatchEnabled = emergencyWatchRequested || updated.emergencyWatchEnabled,
             emergencyWatchAvailable = updated.emergencyWatchAvailable || emergencyWatchRequested,
             spectrum = spectrum?.takeIf { updated.isRunning && it.centerFrequencyMHz == updated.frequencyMHz },
@@ -632,16 +719,17 @@ internal class RadioViewModel(
     }
 
     private fun fineTuneNow() {
-        if (closed || state.value.modulation == RadioModulation.DAB_PLUS || !state.value.isRunning || state.value.spectrum == null) return
+        val current = state.value
+        if (closed || current.modulation == RadioModulation.DAB_PLUS || !current.isRunning || current.spectrum == null) return
         receiver.setEmergencyWatchEnabled(false)
         emergencyWatchRequested = false
         emergencyWatchJob?.cancel()
         emergencyWatchJob = null
         receiver.fineTune()
         val updated = receiver.snapshot()
-        mutableState.value = updated.copy(
+        mutableState.value = updated.withUiStateFrom(current).copy(
             spectrum = null,
-            bandSpectrum = state.value.bandSpectrum,
+            bandSpectrum = current.bandSpectrum,
             emergencyWatchEnabled = false,
         )
     }
@@ -676,23 +764,28 @@ internal class RadioViewModel(
                 )
                 return
             }
-            mutableState.value = state.value.copy(isScanningBand = true, statusMessage = "Scanning 80–240 MHz…")
-            scan = receiver.scanFullBand(scanToken)
+            val startMHz = state.value.scanMinMHz
+            val endMHz = state.value.scanMaxMHz
+            val minInt = startMHz.toInt()
+            val maxInt = endMHz.toInt()
+            mutableState.value = state.value.copy(isScanningBand = true, statusMessage = "Scanning $minInt–$maxInt MHz…")
+            scan = receiver.scanFullBand(scanToken, startMHz, endMHz)
         } catch (exception: Exception) {
             failure = exception
         }
         if (closed) return
+        val previous = state.value
         val updated = try {
             receiver.snapshot()
         } catch (_: Exception) {
-            state.value
+            previous
         }
-        mutableState.value = updated.copy(
+        mutableState.value = updated.withUiStateFrom(previous).copy(
             emergencyWatchEnabled = emergencyWatchRequested || updated.emergencyWatchEnabled,
             emergencyWatchAvailable = updated.emergencyWatchAvailable || emergencyWatchRequested,
             isStarting = false,
             spectrum = null,
-            bandSpectrum = scan?.takeUnless { bandScanCancellationRequested.get() } ?: state.value.bandSpectrum,
+            bandSpectrum = scan?.takeUnless { bandScanCancellationRequested.get() } ?: previous.bandSpectrum,
             isScanningBand = false,
             statusMessage = if (bandScanCancellationRequested.get()) {
                 "Band scan cancelled"
@@ -707,6 +800,54 @@ internal class RadioViewModel(
     override fun bandScanProgress(): Int? {
         if (closed || closeRequested || !state.value.isScanningBand || bandScanCancellationRequested.get()) return null
         return receiver.fullBandScanProgress()
+    }
+
+    override fun selectServiceBandForSpectrum(band: FrequencyServiceBand?) {
+        if (band == null) {
+            resetSpectrumRangeToFull()
+        } else {
+            enqueueBackend {
+                if (closed) return@enqueueBackend
+                val clampedMin = band.startMHz.coerceIn(MIN_RECEIVER_FREQUENCY_MHZ, MAX_RECEIVER_FREQUENCY_MHZ - 0.5)
+                val clampedMax = band.endMHz.coerceIn(clampedMin + 0.5, MAX_RECEIVER_FREQUENCY_MHZ)
+                val current = state.value
+                val targetFreq = if (current.frequencyMHz !in clampedMin..clampedMax) {
+                    (clampedMin + clampedMax) / 2.0
+                } else {
+                    current.frequencyMHz
+                }
+                tuneFrequencyNow(targetFreq)
+                mutableState.value = state.value.copy(
+                    scanMinMHz = clampedMin,
+                    scanMaxMHz = clampedMax,
+                    selectedSpectrumBandName = band.service,
+                )
+            }
+        }
+    }
+
+    override fun setSpectrumRange(minMHz: Double, maxMHz: Double, serviceBandName: String?) {
+        enqueueBackend {
+            if (closed) return@enqueueBackend
+            val clampedMin = minMHz.coerceIn(MIN_RECEIVER_FREQUENCY_MHZ, MAX_RECEIVER_FREQUENCY_MHZ - 0.5)
+            val clampedMax = maxMHz.coerceIn(clampedMin + 0.5, MAX_RECEIVER_FREQUENCY_MHZ)
+            mutableState.value = state.value.copy(
+                scanMinMHz = clampedMin,
+                scanMaxMHz = clampedMax,
+                selectedSpectrumBandName = serviceBandName,
+            )
+        }
+    }
+
+    override fun resetSpectrumRangeToFull() {
+        enqueueBackend {
+            if (closed) return@enqueueBackend
+            mutableState.value = state.value.copy(
+                scanMinMHz = MIN_RECEIVER_FREQUENCY_MHZ,
+                scanMaxMHz = MAX_RECEIVER_FREQUENCY_MHZ,
+                selectedSpectrumBandName = null,
+            )
+        }
     }
 
     override fun close() {
@@ -859,6 +1000,69 @@ internal class RadioViewModel(
         )
     }
 
+    private fun RadioState.withUiStateFrom(previous: RadioState): RadioState {
+        val newVessel = parseAisVessel(aisMessage)
+        val updatedVessels = if (newVessel != null) {
+            val existing = previous.aisVessels[newVessel.mmsi]
+            val merged = if (existing != null) {
+                if (newVessel.msgType in listOf(1, 2, 3, 18)) {
+                    // 1. Position Report (Type 1, 2, 3, 18): update position, speed, course; preserve static metadata
+                    existing.copy(
+                        latitude = if (newVessel.latitude != 0.0) newVessel.latitude else existing.latitude,
+                        longitude = if (newVessel.longitude != 0.0) newVessel.longitude else existing.longitude,
+                        speedKnots = newVessel.speedKnots,
+                        courseDegrees = newVessel.courseDegrees,
+                        msgType = newVessel.msgType,
+                    )
+                } else if (newVessel.msgType in listOf(5, 24)) {
+                    // 2. Static Data (Type 5, 24): update vessel name, call sign, ship type, destination, IMO, dimensions, ETA, draught; preserve position
+                    existing.copy(
+                        msgType = newVessel.msgType,
+                        vesselName = newVessel.vesselName?.takeIf { it.isNotBlank() } ?: existing.vesselName,
+                        callSign = newVessel.callSign?.takeIf { it.isNotBlank() } ?: existing.callSign,
+                        shipType = if (newVessel.shipType > 0) newVessel.shipType else existing.shipType,
+                        destination = newVessel.destination?.takeIf { it.isNotBlank() } ?: existing.destination,
+                        imoNumber = if (newVessel.imoNumber > 0L) newVessel.imoNumber else existing.imoNumber,
+                        dimensionString = newVessel.dimensionString?.takeIf { it.isNotBlank() } ?: existing.dimensionString,
+                        epfdFixType = if (newVessel.epfdFixType > 0) newVessel.epfdFixType else existing.epfdFixType,
+                        etaString = newVessel.etaString?.takeIf { it.isNotBlank() } ?: existing.etaString,
+                        draughtMeters = if (newVessel.draughtMeters > 0.0) newVessel.draughtMeters else existing.draughtMeters,
+                        dte = newVessel.dte,
+                        aisVersion = newVessel.aisVersion,
+                    )
+                } else {
+                    existing.copy(
+                        latitude = if (newVessel.latitude != 0.0) newVessel.latitude else existing.latitude,
+                        longitude = if (newVessel.longitude != 0.0) newVessel.longitude else existing.longitude,
+                        speedKnots = if (newVessel.speedKnots != 0.0) newVessel.speedKnots else existing.speedKnots,
+                        courseDegrees = if (newVessel.courseDegrees != 0.0) newVessel.courseDegrees else existing.courseDegrees,
+                        msgType = newVessel.msgType,
+                        vesselName = newVessel.vesselName?.takeIf { it.isNotBlank() } ?: existing.vesselName,
+                        callSign = newVessel.callSign?.takeIf { it.isNotBlank() } ?: existing.callSign,
+                        shipType = if (newVessel.shipType > 0) newVessel.shipType else existing.shipType,
+                        destination = newVessel.destination?.takeIf { it.isNotBlank() } ?: existing.destination,
+                    )
+                }
+            } else {
+                newVessel
+            }
+            previous.aisVessels + (merged.mmsi to merged)
+        } else {
+            previous.aisVessels
+        }
+        return copy(
+            scanMinMHz = previous.scanMinMHz,
+            scanMaxMHz = previous.scanMaxMHz,
+            selectedSpectrumBandName = previous.selectedSpectrumBandName,
+            isAutoDeviationEnabled = previous.isAutoDeviationEnabled,
+            isAutoRfBandwidthEnabled = previous.isAutoRfBandwidthEnabled,
+            isAudioFilterBypassed = previous.isAudioFilterBypassed,
+            tunerGainDb = previous.tunerGainDb,
+            directSamplingMode = previous.directSamplingMode,
+            aisVessels = updatedVessels,
+        )
+    }
+
     private fun update(operation: () -> Unit) {
         if (closed) return
         val previous = state.value
@@ -867,7 +1071,7 @@ internal class RadioViewModel(
         val spectrum = previous.spectrum.takeIf {
             updated.isRunning && previous.isRunning && updated.frequencyMHz == previous.frequencyMHz
         }
-        mutableState.value = updated.copy(
+        mutableState.value = updated.withUiStateFrom(previous).copy(
             emergencyWatchEnabled = emergencyWatchRequested || updated.emergencyWatchEnabled,
             emergencyWatchAvailable = updated.emergencyWatchAvailable || emergencyWatchRequested,
             spectrum = spectrum,

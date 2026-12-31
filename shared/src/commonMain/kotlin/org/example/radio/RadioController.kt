@@ -3,7 +3,7 @@ package org.example.radio
 import androidx.compose.runtime.State
 
 const val MIN_RECEIVER_FREQUENCY_MHZ = 20.0
-const val MAX_ANALOG_RECEIVER_FREQUENCY_MHZ = 174.0
+const val MAX_ANALOG_RECEIVER_FREQUENCY_MHZ = 240.0
 const val MAX_RECEIVER_FREQUENCY_MHZ = 240.0
 const val MIN_AUDIO_BANDWIDTH_KHZ = 2.5
 const val MAX_AUDIO_BANDWIDTH_KHZ = 75.0
@@ -89,17 +89,24 @@ interface RadioController {
     fun tuneFrequency(frequencyMHz: Double)
     fun setModulation(modulation: RadioModulation)
     fun setVolume(volume: Int)
+    fun setTunerGain(gainDb: Double)
+    fun setDirectSamplingMode(mode: Int)
     fun setEmergencyWatchEnabled(enabled: Boolean)
     fun setAudioBandwidth(bandwidthKHz: Double)
+    fun setAudioFilterBypassed(bypassed: Boolean)
     fun setRfBandwidth(bandwidthKHz: Double)
     fun setFrequencyDeviation(deviationKHz: Double)
     fun setAutoDeviationEnabled(enabled: Boolean)
     fun setAutoRfBandwidthEnabled(enabled: Boolean)
     fun applyRecommendedDeviation()
     fun applyRecommendedRfBandwidth()
+    fun applyAisPreset()
     fun autoAudioBandwidth()
     fun refreshSpectrum()
     fun fineTune()
+    fun selectServiceBandForSpectrum(band: FrequencyServiceBand?)
+    fun setSpectrumRange(minMHz: Double, maxMHz: Double, serviceBandName: String? = null)
+    fun resetSpectrumRangeToFull()
     fun scanFullBand()
     fun bandScanProgress(): Int? = null
     fun scanDabServices()

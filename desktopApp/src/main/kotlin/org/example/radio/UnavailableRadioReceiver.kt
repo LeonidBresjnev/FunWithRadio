@@ -18,6 +18,6 @@ internal class UnavailableRadioReceiver(private val reason: String) : ReceiverBa
     override fun autoAudioBandwidth(): Double? = null
     override fun spectrum() = null
     override fun fineTune(): Double? = null
-    override fun scanFullBand(): BandSpectrumSnapshot? = null
+    override fun scanFullBand(startMHz: Double, endMHz: Double): BandSpectrumSnapshot? = null
     override fun close() = Unit
 }

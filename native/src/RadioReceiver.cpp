@@ -8,7 +8,7 @@ namespace radio {
 
 namespace {
 constexpr double minimumFrequencyMHz = 20.0;
-constexpr double maximumFrequencyMHz = 174.0;
+constexpr double maximumFrequencyMHz = 240.0;
 constexpr int minimumVolume = 0;
 constexpr int maximumVolume = 100;
 }

@@ -11,7 +11,7 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     override fun snapshot(): RadioState {
         ensureOpen()
         val values = nativeSnapshot(handle).split('|')
-        check(values.size == 13) { "Unexpected native receiver state: found ${values.size} items instead of 13" }
+        check(values.size == 17) { "Unexpected native receiver state: found ${values.size} items instead of 17" }
         val running = values[0].toBooleanStrict()
         return RadioState(
             isRunning = running,
@@ -27,6 +27,10 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
             emergencyWatchAvailable = values[10].toBooleanStrict(),
             emergencyChannelActive = values[11].toBooleanStrict(),
             rds = if (running) parseRds(values[12]) else null,
+            aisMessage = if (running && values[13] != "-") values[13].ifBlank { null } else null,
+            isAudioFilterBypassed = values[14].toBooleanStrict(),
+            tunerGainDb = values[15].toDouble(),
+            directSamplingMode = values[16].toInt(),
         )
     }
 
@@ -71,6 +75,12 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     }
 
     @Synchronized
+    override fun setAudioFilterBypassed(bypassed: Boolean) {
+        ensureOpen()
+        nativeSetAudioFilterBypassed(handle, bypassed)
+    }
+
+    @Synchronized
     override fun setRfBandwidth(bandwidthKHz: Double) {
         ensureOpen()
         nativeSetRfBandwidth(handle, bandwidthKHz)
@@ -86,6 +96,18 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     override fun setVolume(volume: Int) {
         ensureOpen()
         nativeSetVolume(handle, volume)
+    }
+
+    @Synchronized
+    override fun setTunerGain(gainDb: Double) {
+        ensureOpen()
+        nativeSetTunerGain(handle, gainDb)
+    }
+
+    @Synchronized
+    override fun setDirectSamplingMode(mode: Int) {
+        ensureOpen()
+        nativeSetDirectSamplingMode(handle, mode)
     }
 
     @Synchronized
@@ -114,8 +136,8 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     }
 
     @Synchronized
-    override fun scanFullBand(): BandSpectrumSnapshot? {
-        return scanFullBand(prepareFullBandScan())
+    override fun scanFullBand(startMHz: Double, endMHz: Double): BandSpectrumSnapshot? {
+        return scanFullBand(prepareFullBandScan(), startMHz, endMHz)
     }
 
     @Synchronized
@@ -125,13 +147,21 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     }
 
     @Synchronized
-    override fun scanFullBand(scanToken: Long): BandSpectrumSnapshot? {
+    override fun scanFullBand(scanToken: Long, startMHz: Double, endMHz: Double): BandSpectrumSnapshot? {
         ensureOpen()
-        val encoded = nativeScanFullBand(handle, scanToken)
+        val encoded = nativeScanFullBand(handle, scanToken, startMHz, endMHz)
         if (encoded.isBlank()) return null
         return try {
-            val powerDb = encoded.split(',').map(String::toFloat)
-            if (powerDb.isEmpty()) null else BandSpectrumSnapshot(powerDb)
+            val parts = encoded.split(';')
+            if (parts.size == 3) {
+                val sMHz = parts[0].toDouble()
+                val eMHz = parts[1].toDouble()
+                val powerDb = parts[2].split(',').map(String::toFloat)
+                if (powerDb.isEmpty()) null else BandSpectrumSnapshot(powerDb, sMHz, eMHz)
+            } else {
+                val powerDb = encoded.split(',').map(String::toFloat)
+                if (powerDb.isEmpty()) null else BandSpectrumSnapshot(powerDb, startMHz, endMHz)
+            }
         } catch (_: NumberFormatException) {
             null
         }
@@ -166,16 +196,19 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     private external fun nativeTune(handle: Long, frequencyMHz: Double)
     private external fun nativeSetModulation(handle: Long, modulation: Int)
     private external fun nativeSetAudioBandwidth(handle: Long, bandwidthKHz: Double)
+    private external fun nativeSetAudioFilterBypassed(handle: Long, bypassed: Boolean)
     private external fun nativeSetRfBandwidth(handle: Long, bandwidthKHz: Double)
     private external fun nativeSetFrequencyDeviation(handle: Long, deviationKHz: Double)
     private external fun nativeSetVolume(handle: Long, volume: Int)
+    private external fun nativeSetTunerGain(handle: Long, gainDb: Double)
+    private external fun nativeSetDirectSamplingMode(handle: Long, mode: Int)
     private external fun nativeSetEmergencyWatchEnabled(handle: Long, enabled: Boolean): Boolean
     private external fun nativeProbeEmergencyChannel(handle: Long, resumePrevious: Boolean): Boolean
     private external fun nativeAutoAudioBandwidth(handle: Long): Double
     private external fun nativeSnapshot(handle: Long): String
     private external fun nativeSpectrum(handle: Long): String
     private external fun nativeFineTune(handle: Long): Double
-    private external fun nativeScanFullBand(handle: Long, scanToken: Long): String
+    private external fun nativeScanFullBand(handle: Long, scanToken: Long, startMHz: Double, endMHz: Double): String
     private external fun nativePrepareFullBandScan(handle: Long): Long
     private external fun nativeCancelFullBandScan(handle: Long)
     private external fun nativeFullBandScanProgress(handle: Long): Int

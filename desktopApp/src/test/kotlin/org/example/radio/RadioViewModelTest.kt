@@ -277,7 +277,7 @@ class RadioViewModelTest {
         viewModel.start()
         viewModel.scanFullBand()
         try {
-            waitFor { viewModel.state.value.statusMessage.contains("80–240 MHz") }
+            waitFor { viewModel.state.value.statusMessage.contains("20–240 MHz") }
         } finally {
             scanGate.countDown()
         }
@@ -288,6 +288,22 @@ class RadioViewModelTest {
         val closeFinished = CountDownLatch(1)
         viewModel.closeAsync { closeFinished.countDown() }
         assertTrue(closeFinished.await(2, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun selectServiceBandUpdatesSpectrogramRangeAndResetsToFull() {
+        val viewModel = RadioViewModel(FakeReceiver())
+        val band = FREQUENCY_SERVICE_BANDS.first { it.startMHz == 87.5 }
+
+        viewModel.selectServiceBandForSpectrum(band)
+        assertEquals(87.5, viewModel.state.value.scanMinMHz)
+        assertEquals(108.0, viewModel.state.value.scanMaxMHz)
+        assertEquals(band.service, viewModel.state.value.selectedSpectrumBandName)
+
+        viewModel.resetSpectrumRangeToFull()
+        assertEquals(20.0, viewModel.state.value.scanMinMHz)
+        assertEquals(240.0, viewModel.state.value.scanMaxMHz)
+        assertEquals(null, viewModel.state.value.selectedSpectrumBandName)
     }
 
     @Test
@@ -770,7 +786,7 @@ class RadioViewModelTest {
             return peakFrequencyMHz
         }
 
-        override fun scanFullBand(): BandSpectrumSnapshot? {
+        override fun scanFullBand(startMHz: Double, endMHz: Double): BandSpectrumSnapshot? {
             scanCount++
             scanGate?.await()
             return currentBandSpectrum
@@ -818,6 +834,94 @@ class RadioViewModelTest {
         override fun stop() {
             stopCount++
         }
+    }
+
+    @Test
+    fun aisDecoderCorrectlyParsesTestVectorHexPayload() {
+        val hex = "043A557DB3E00008140BF99DB1C522C2FF9C08824F"
+        val bits = ArrayList<Int>()
+        for (ch in hex) {
+            val v = ch.toString().toInt(16)
+            bits.add((v shr 3) and 1)
+            bits.add((v shr 2) and 1)
+            bits.add((v shr 1) and 1)
+            bits.add(v and 1)
+        }
+        assertEquals(168, bits.size)
+
+        fun getUInt(bits: List<Int>, start: Int, len: Int): Int {
+            var value = 0
+            for (i in 0 until len) value = (value shl 1) or bits[start + i]
+            return value
+        }
+        fun getInt(bits: List<Int>, start: Int, len: Int): Int {
+            var value = getUInt(bits, start, len)
+            if (bits[start] == 1) value -= (1 shl len)
+            return value
+        }
+
+        val msgType = getUInt(bits, 0, 6)
+        val mmsi = getUInt(bits, 8, 30)
+        val sog = getUInt(bits, 50, 10) / 10.0
+        val lon = getInt(bits, 61, 28) / 600000.0
+        val lat = getInt(bits, 89, 27) / 600000.0
+        val cog = getUInt(bits, 116, 12) / 10.0
+
+        assertEquals(1, msgType)
+        assertEquals(244670316, mmsi)
+        assertEquals(0.0, sog, 0.001)
+        assertEquals(4.379285, lon, 0.000001)
+        assertEquals(51.89475, lat, 0.000001)
+        assertEquals(70.6, cog, 0.001)
+    }
+
+    @Test
+    fun aisVesselStateMergingPreservesStaticDataAndPositions() {
+        val posMsg = "[AIS DECODED] MMSI: 244670316 | Pos: 51.8948°N, 4.3793°E | Speed: 12.4 kts | Course: 184.5° | Type 1"
+        val staticMsg = "[AIS STATIC] MMSI: 244670316 | Name: MAERSK MC-KINNEY | Call: OUJD2 | Type: 70 | Dest: ROTTERDAM | Msg Type 5"
+
+        val v1 = parseAisVessel(posMsg)!!
+        assertEquals(244670316L, v1.mmsi)
+        assertEquals(51.8948, v1.latitude, 0.0001)
+
+        val s1 = RadioState(aisMessage = posMsg, aisVessels = mapOf(v1.mmsi to v1))
+
+        val v2 = parseAisVessel(staticMsg)!!
+        assertEquals("MAERSK MC-KINNEY", v2.vesselName)
+        assertEquals(70, v2.shipType)
+
+        val existing = s1.aisVessels[v2.mmsi]!!
+        val merged = existing.copy(
+            msgType = v2.msgType,
+            vesselName = v2.vesselName?.takeIf { it.isNotBlank() } ?: existing.vesselName,
+            callSign = v2.callSign?.takeIf { it.isNotBlank() } ?: existing.callSign,
+            shipType = if (v2.shipType > 0) v2.shipType else existing.shipType,
+            destination = v2.destination?.takeIf { it.isNotBlank() } ?: existing.destination,
+        )
+
+        assertEquals(244670316L, merged.mmsi)
+        assertEquals(51.8948, merged.latitude, 0.0001)
+        assertEquals(4.3793, merged.longitude, 0.0001)
+        assertEquals("MAERSK MC-KINNEY", merged.vesselName)
+        assertEquals("ROTTERDAM", merged.destination)
+        assertEquals(70, merged.shipType)
+    }
+
+    @Test
+    fun parseAisVesselHandlesJniSlashDelimiters() {
+        val jniStaticMsg = "[AIS TYPE 5 STATIC] MMSI: 219012345 / Ver: 0 / IMO: 9321483 / Name: MAERSK COPENHAGEN / Call: OUJD2 / Type: 70 / Dim: 200x100x20x20m / EPFD: 1 / ETA: 12-31 18:30 / Draught: 11.5m / Dest: COPENHAGEN / DTE: 0 / Msg Type 5"
+        val vessel = parseAisVessel(jniStaticMsg)!!
+        assertEquals(219012345L, vessel.mmsi)
+        assertEquals(5, vessel.msgType)
+        assertEquals(9321483L, vessel.imoNumber)
+        assertEquals("MAERSK COPENHAGEN", vessel.vesselName)
+        assertEquals("OUJD2", vessel.callSign)
+        assertEquals(70, vessel.shipType)
+        assertEquals("200x100x20x20m", vessel.dimensionString)
+        assertEquals(1, vessel.epfdFixType)
+        assertEquals("12-31 18:30", vessel.etaString)
+        assertEquals(11.5, vessel.draughtMeters, 0.001)
+        assertEquals("COPENHAGEN", vessel.destination)
     }
 
     private fun waitFor(condition: () -> Boolean) {

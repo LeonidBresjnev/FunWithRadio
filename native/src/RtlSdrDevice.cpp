@@ -33,8 +33,8 @@ constexpr unsigned int kFullBandDisplayBins = 1024;
 constexpr double kSpectrumBinWidthHz = kSampleRate / kSpectrumFftSize;
 constexpr double kPeakSearchRadiusHz = 150'000.0;
 constexpr double kDcExclusionHz = 15'000.0;
-constexpr double kReceiverBandMinimumMHz = 80.0;
-constexpr double kReceiverBandMaximumMHz = 174.0;
+constexpr double kReceiverBandMinimumMHz = 20.0;
+constexpr double kReceiverBandMaximumMHz = 240.0;
 constexpr double kScanBandMaximumMHz = 240.0;
 constexpr double kSweepCenterStepMHz = 1.8;
 constexpr double kSweepCenterOffsetMHz = 1.0;
@@ -82,8 +82,15 @@ bool RtlSdrDevice::start(double frequencyMHz, int volume, std::string& error, bo
         return false;
     }
     std::clog << "VHF: configuring tuner at " << frequencyMHz << " MHz" << std::endl;
+    const int dsMode = directSamplingMode_.load(std::memory_order_acquire);
+    // Apply direct sampling BEFORE gain/frequency: librtlsdr's rtlsdr_set_direct_sampling(dev, 0)
+    // re-initializes the tuner chip and resets gain/frequency registers. A freshly opened device is already mode 0.
+    if (dsMode != 0 && setDirectSampling_) {
+        setDirectSampling_(device_, dsMode);
+    }
+    setTunerGainMode_(device_, 1);
+    if (setTunerGain_) setTunerGain_(device_, tunerGainTenthsDb_.load(std::memory_order_acquire));
     if (setSampleRate_(device_, static_cast<unsigned int>(kSampleRate)) != 0 ||
-        setTunerGainMode_(device_, 0) != 0 ||
         !setFrequency(frequencyMHz, error) ||
         resetBuffer_(device_) != 0) {
         if (error.empty()) error = "Could not configure RTL-SDR device";
@@ -104,7 +111,10 @@ bool RtlSdrDevice::start(double frequencyMHz, int volume, std::string& error, bo
     deemphasis_ = envelopeDc_ = decimationSum_ = 0.0f;
     decimationCount_ = 0;
     hasPreviousIq_ = false;
+    nfmDecimator_.reset();
     rdsDecoder_.reset();
+    aisDecoder_.reset();
+    aisResetGenerationSeen_ = aisResetGeneration_.load(std::memory_order_acquire);
     try {
         std::clog << "VHF: starting sample capture" << std::endl;
         captureThread_ = std::thread(&RtlSdrDevice::captureLoop, this);
@@ -143,6 +153,7 @@ bool RtlSdrDevice::setFrequencyWithoutEmergencyLock(double frequencyMHz, std::st
     centerFrequencyMHz_.store(frequencyMHz, std::memory_order_release);
     spectrumGeneration_.fetch_add(1, std::memory_order_acq_rel);
     audioFilterGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    aisResetGeneration_.fetch_add(1, std::memory_order_acq_rel);
     {
         std::lock_guard<std::mutex> lock(spectrumMutex_);
         latestSpectrum_ = {};
@@ -150,6 +161,40 @@ bool RtlSdrDevice::setFrequencyWithoutEmergencyLock(double frequencyMHz, std::st
         hasSpectrum_ = false;
     }
     return true;
+}
+
+void RtlSdrDevice::setTunerGainDb(double gainDb) {
+    const int tenths = static_cast<int>(std::round(std::clamp(gainDb, 0.0, 50.0) * 10.0));
+    tunerGainTenthsDb_.store(tenths, std::memory_order_release);
+    if (device_ && setTunerGainMode_) {
+        setTunerGainMode_(device_, 1);
+        if (setTunerGain_) setTunerGain_(device_, tenths);
+    }
+}
+
+double RtlSdrDevice::tunerGainDb() const {
+    return static_cast<double>(tunerGainTenthsDb_.load(std::memory_order_acquire)) / 10.0;
+}
+
+void RtlSdrDevice::setDirectSamplingMode(int mode) {
+    const int clamped = std::clamp(mode, 0, 2);
+    const int previous = directSamplingMode_.exchange(clamped, std::memory_order_acq_rel);
+    if (device_ && setDirectSampling_ && clamped != previous) {
+        setDirectSampling_(device_, clamped);
+        // Switching back to quadrature mode (0) re-initializes the tuner chip in librtlsdr,
+        // so re-apply manual gain and center frequency.
+        if (clamped == 0) {
+            if (setTunerGainMode_) setTunerGainMode_(device_, 1);
+            if (setTunerGain_) setTunerGain_(device_, tunerGainTenthsDb_.load(std::memory_order_acquire));
+            const auto frequencyHz = static_cast<unsigned int>(
+                centerFrequencyMHz_.load(std::memory_order_acquire) * 1'000'000.0 + 0.5);
+            if (setCenterFrequency_) setCenterFrequency_(device_, frequencyHz);
+        }
+    }
+}
+
+int RtlSdrDevice::directSamplingMode() const {
+    return directSamplingMode_.load(std::memory_order_acquire);
 }
 
 bool RtlSdrDevice::setEmergencyWatchEnabled(bool enabled, std::string& error) {
@@ -429,6 +474,10 @@ std::string RtlSdrDevice::rdsText() const {
     return rdsDecoder_.text();
 }
 
+std::string RtlSdrDevice::aisText() const {
+    return aisDecoder_.formattedReport();
+}
+
 bool RtlSdrDevice::spectrumSnapshot(SpectrumSnapshot& snapshot) const {
     std::lock_guard<std::mutex> lock(spectrumMutex_);
     if (!hasSpectrum_) return false;
@@ -486,13 +535,17 @@ bool RtlSdrDevice::findNearestPeak(double frequencyMHz, double& peakFrequencyMHz
     return true;
 }
 
-bool RtlSdrDevice::scanFullBand(std::vector<float>& powerDb, std::string& error,
+bool RtlSdrDevice::scanFullBand(double startFrequencyMHz, double endFrequencyMHz,
+                                std::vector<float>& powerDb, std::string& error,
                                 const std::atomic<std::uint64_t>& scanGeneration,
                                 std::uint64_t expectedGeneration, std::atomic<int>& progressPercent) {
     if (device_ == nullptr || stopping_.load(std::memory_order_acquire)) {
         error = "Start the RTL-SDR receiver before scanning the VHF band";
         return false;
     }
+
+    const double scanStart = std::clamp(startFrequencyMHz, kReceiverBandMinimumMHz, kScanBandMaximumMHz);
+    const double scanEnd = std::clamp(endFrequencyMHz, scanStart + 0.5, kScanBandMaximumMHz);
 
     const double selectedFrequencyMHz = centerFrequencyMHz_.load(std::memory_order_acquire);
     scanning_.store(true, std::memory_order_release);
@@ -502,11 +555,10 @@ bool RtlSdrDevice::scanFullBand(std::vector<float>& powerDb, std::string& error,
     int completedSlices = 0;
     std::vector<double> scannedPowerLinear(kFullBandDisplayBins, 0.0);
     std::vector<unsigned int> scannedPowerCounts(kFullBandDisplayBins, 0);
-    const int sweepSliceCount = static_cast<int>(std::ceil(
-        (kScanBandMaximumMHz - kReceiverBandMinimumMHz) / kSweepCenterStepMHz));
+    const int sweepSliceCount = std::max(1, static_cast<int>(std::ceil((scanEnd - scanStart) / kSweepCenterStepMHz)));
     int sliceIndex = 0;
-    for (double centerFrequencyMHz = kReceiverBandMinimumMHz + kSweepCenterOffsetMHz;
-         centerFrequencyMHz - 1.0 <= kScanBandMaximumMHz;
+    for (double centerFrequencyMHz = scanStart + kSweepCenterOffsetMHz;
+         centerFrequencyMHz - 1.0 <= scanEnd;
          centerFrequencyMHz += kSweepCenterStepMHz, ++sliceIndex) {
         if (scanGeneration.load(std::memory_order_acquire) != expectedGeneration ||
             stopping_.load(std::memory_order_acquire)) {
@@ -546,12 +598,12 @@ bool RtlSdrDevice::scanFullBand(std::vector<float>& powerDb, std::string& error,
                                         (index + 0.5) * 2.4 / slice.powerDb.size();
             const double offsetHz = (frequencyMHz - centerFrequencyMHz) * 1'000'000.0;
             if (std::abs(offsetHz) < kDcExclusionHz || std::abs(offsetHz) > 1'000'000.0 ||
-                frequencyMHz < kReceiverBandMinimumMHz ||
-                frequencyMHz > kScanBandMaximumMHz) {
+                frequencyMHz < scanStart ||
+                frequencyMHz > scanEnd) {
                 continue;
             }
             const auto bandIndex = static_cast<unsigned int>(
-                (frequencyMHz - kReceiverBandMinimumMHz) / (kScanBandMaximumMHz - kReceiverBandMinimumMHz) *
+                (frequencyMHz - scanStart) / (scanEnd - scanStart) *
                 kFullBandDisplayBins);
             if (bandIndex < kFullBandDisplayBins) {
                 scannedPowerLinear[bandIndex] += std::pow(10.0, slice.powerDb[index] / 10.0);
@@ -610,6 +662,8 @@ bool RtlSdrDevice::load(std::string& error) {
     setCenterFrequency_ = reinterpret_cast<decltype(setCenterFrequency_)>(symbol("rtlsdr_set_center_freq"));
     setSampleRate_ = reinterpret_cast<decltype(setSampleRate_)>(symbol("rtlsdr_set_sample_rate"));
     setTunerGainMode_ = reinterpret_cast<decltype(setTunerGainMode_)>(symbol("rtlsdr_set_tuner_gain_mode"));
+    setTunerGain_ = reinterpret_cast<decltype(setTunerGain_)>(symbol("rtlsdr_set_tuner_gain"));
+    setDirectSampling_ = reinterpret_cast<decltype(setDirectSampling_)>(symbol("rtlsdr_set_direct_sampling"));
     resetBuffer_ = reinterpret_cast<decltype(resetBuffer_)>(symbol("rtlsdr_reset_buffer"));
     readAsync_ = reinterpret_cast<ReadAsync>(symbol("rtlsdr_read_async"));
     cancelAsync_ = reinterpret_cast<decltype(cancelAsync_)>(symbol("rtlsdr_cancel_async"));
@@ -696,6 +750,13 @@ void RtlSdrDevice::processSamples(const unsigned char* samples, unsigned int len
         if (emergencyProbeMode_.load(std::memory_order_acquire)) updateSpectrum(samples, length);
         return;
     }
+    const unsigned long long aisResetGen = aisResetGeneration_.load(std::memory_order_acquire);
+    if (aisResetGen != aisResetGenerationSeen_) {
+        nfmDecimator_.reset();
+        aisDecoder_.reset();
+        aisResetGenerationSeen_ = aisResetGen;
+    }
+
     const unsigned long long filterGeneration = audioFilterGeneration_.load(std::memory_order_acquire);
     if (filterGeneration != audioFilterGenerationSeen_) {
         const int mod = modulation_.load(std::memory_order_relaxed);
@@ -709,7 +770,7 @@ void RtlSdrDevice::processSamples(const unsigned char* samples, unsigned int len
         audioChebyshevFilter_.design(audioBwHz, static_cast<double>(kAudioRate), 0.5);
         audioChebyshevFilter_.reset();
 
-        // 2. Pre-demodulation RF/IF low-pass filter on raw IQ at 2.4 MHz
+        // 2. Pre-demodulation RF/IF low-pass filter
         double rfBandwidthHz;
         if (rfBwKHz > 0.0f) {
             rfBandwidthHz = static_cast<double>(rfBwKHz) * 1000.0;
@@ -723,7 +784,10 @@ void RtlSdrDevice::processSamples(const unsigned char* samples, unsigned int len
             }
         }
 
-        const double rfCutoffHz = std::min(rfBandwidthHz * 0.5, kSampleRate * 0.45);
+        // Update 48 kSPS complex channel filter for NFM audio branch
+        nfmDecimator_.setAudioRfBandwidthHz(rfBandwidthHz);
+
+        const double rfCutoffHz = std::clamp(rfBandwidthHz * 0.5, 100'000.0, kSampleRate * 0.45);
         designButterworthLpf(rfCutoffHz, kSampleRate, rfFilterI_);
         designButterworthLpf(rfCutoffHz, kSampleRate, rfFilterQ_);
         rfFilterI_.reset();
@@ -741,58 +805,91 @@ void RtlSdrDevice::processSamples(const unsigned char* samples, unsigned int len
     const float iqDcAlpha = 0.00002f;
     const float deemphasisAlpha = static_cast<float>(1.0 - std::exp(-1.0 / (kAudioRate * 75e-6)));
     const int modulation = modulation_.load(std::memory_order_relaxed);
+    const double deviationHz = std::max(1000.0, static_cast<double>(frequencyDeviationKHz_.load(std::memory_order_relaxed)) * 1000.0);
+    const bool audioFilterBypassed = isAudioFilterBypassed_.load(std::memory_order_relaxed);
+    const float volumeScale = 0.8f * volume_.load(std::memory_order_relaxed) / 100.0f;
 
-    for (unsigned int index = 0; index + 1 < length; index += 2) {
-        const float rawI = (static_cast<float>(samples[index]) - 127.5f) / 127.5f;
-        const float rawQ = (static_cast<float>(samples[index + 1]) - 127.5f) / 127.5f;
-        dcI_ += iqDcAlpha * (rawI - dcI_);
-        dcQ_ += iqDcAlpha * (rawQ - dcQ_);
-        const float iUnfiltered = rawI - dcI_;
-        const float qUnfiltered = rawQ - dcQ_;
+    if (modulation == 2) {
+        // Narrow FM & AIS: decimate and channel-filter complex IQ (2.4 MSPS -> 240 kSPS -> 48 kSPS)
+        // BEFORE the nonlinear FM discriminator to gain >20 dB SNR and reject adjacent channels.
+        for (unsigned int index = 0; index + 1 < length; index += 2) {
+            const float rawI = (static_cast<float>(samples[index]) - 127.5f) / 127.5f;
+            const float rawQ = (static_cast<float>(samples[index + 1]) - 127.5f) / 127.5f;
+            dcI_ += iqDcAlpha * (rawI - dcI_);
+            dcQ_ += iqDcAlpha * (rawQ - dcQ_);
+            const float iUnfiltered = rawI - dcI_;
+            const float qUnfiltered = rawQ - dcQ_;
 
-        // Pre-demodulation RF/IF bandwidth filter on raw IQ samples
-        const float i = rfFilterI_.process(iUnfiltered);
-        const float q = rfFilterQ_.process(qUnfiltered);
+            float audioInstFreqHz = 0.0f;
+            float aisInstFreqHz = 0.0f;
+            if (nfmDecimator_.processSample(iUnfiltered, qUnfiltered, audioInstFreqHz, aisInstFreqHz)) {
+                // Dedicated linear-phase AIS GMSK branch (independent of audio filter/volume/deviation)
+                aisDecoder_.processSample(aisInstFreqHz);
 
-        if (hasPreviousIq_) {
-            const float cross = previousI_ * q - previousQ_ * i;
-            const float dot = previousI_ * i + previousQ_ * q;
-            float demodulated;
-            if (modulation == 1) { // AM
-                const float envelope = std::sqrt(i * i + q * q);
-                envelopeDc_ += 0.0002f * (envelope - envelopeDc_);
-                demodulated = (envelope - envelopeDc_) * 2.0f;
-            } else { // FM (WFM or NFM)
-                const double deviationHz = static_cast<double>(frequencyDeviationKHz_.load(std::memory_order_relaxed)) * 1000.0;
-                demodulated = std::atan2(cross, dot) *
-                              static_cast<float>(kSampleRate / (2.0 * 3.14159265358979323846 * deviationHz));
-            }
-            if (modulation == 0) rdsDecoder_.process(demodulated);
-
-            decimationSum_ += demodulated;
-            if (++decimationCount_ == kDecimation) {
-                const float audioSample = decimationSum_ / kDecimation;
-                decimationSum_ = 0.0f;
-                decimationCount_ = 0;
-                float processedSample = audioSample;
-                if (modulation == 0) {
-                    deemphasis_ += deemphasisAlpha * (audioSample - deemphasis_);
-                    processedSample = deemphasis_;
+                // User NFM audio branch
+                float processedSample = audioInstFreqHz / static_cast<float>(deviationHz);
+                if (!audioFilterBypassed) {
+                    processedSample = audioChebyshevFilter_.process(processedSample);
                 }
-
-                // Post-demodulation audio Chebyshev low-pass filter (at 48 kHz audio rate)
-                processedSample = audioChebyshevFilter_.process(processedSample);
-
-                const float scaled = std::clamp(processedSample * 0.8f * volume_.load(std::memory_order_relaxed) / 100.0f,
-                                                -1.0f, 1.0f);
+                const float scaled = std::clamp(processedSample * volumeScale, -1.0f, 1.0f);
                 if (outputCount < output.size()) {
                     output[outputCount++] = static_cast<short>(scaled * 32767.0f);
                 }
             }
         }
-        previousI_ = i;
-        previousQ_ = q;
-        hasPreviousIq_ = true;
+    } else {
+        for (unsigned int index = 0; index + 1 < length; index += 2) {
+            const float rawI = (static_cast<float>(samples[index]) - 127.5f) / 127.5f;
+            const float rawQ = (static_cast<float>(samples[index + 1]) - 127.5f) / 127.5f;
+            dcI_ += iqDcAlpha * (rawI - dcI_);
+            dcQ_ += iqDcAlpha * (rawQ - dcQ_);
+            const float iUnfiltered = rawI - dcI_;
+            const float qUnfiltered = rawQ - dcQ_;
+
+            // Pre-demodulation RF/IF bandwidth filter on raw IQ samples
+            const float i = rfFilterI_.process(iUnfiltered);
+            const float q = rfFilterQ_.process(qUnfiltered);
+
+            if (hasPreviousIq_) {
+                const float cross = previousI_ * q - previousQ_ * i;
+                const float dot = previousI_ * i + previousQ_ * q;
+                float demodulated;
+                if (modulation == 1) { // AM
+                    const float envelope = std::sqrt(i * i + q * q);
+                    envelopeDc_ += 0.0002f * (envelope - envelopeDc_);
+                    demodulated = (envelope - envelopeDc_) * 2.0f;
+                } else { // WFM
+                    demodulated = std::atan2(cross, dot) *
+                                  static_cast<float>(kSampleRate / (2.0 * 3.14159265358979323846 * deviationHz));
+                }
+                if (modulation == 0) rdsDecoder_.process(demodulated);
+
+                decimationSum_ += demodulated;
+                if (++decimationCount_ == kDecimation) {
+                    const float audioSample = decimationSum_ / kDecimation;
+                    decimationSum_ = 0.0f;
+                    decimationCount_ = 0;
+                    float processedSample = audioSample;
+                    if (modulation == 0) {
+                        deemphasis_ += deemphasisAlpha * (audioSample - deemphasis_);
+                        processedSample = deemphasis_;
+                    }
+
+                    // Post-demodulation audio Chebyshev low-pass filter (at 48 kHz audio rate)
+                    if (!audioFilterBypassed) {
+                        processedSample = audioChebyshevFilter_.process(processedSample);
+                    }
+
+                    const float scaled = std::clamp(processedSample * volumeScale, -1.0f, 1.0f);
+                    if (outputCount < output.size()) {
+                        output[outputCount++] = static_cast<short>(scaled * 32767.0f);
+                    }
+                }
+            }
+            previousI_ = i;
+            previousQ_ = q;
+            hasPreviousIq_ = true;
+        }
     }
     queueAudio(output.data(), outputCount);
 }
