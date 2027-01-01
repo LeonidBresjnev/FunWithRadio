@@ -15,6 +15,17 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.milliseconds
+import org.example.radio.dab.DAB_BAND_III_CHANNELS
+import org.example.radio.dab.DabEnsemble
+import org.example.radio.dab.DabReceiverBackend
+import org.example.radio.dab.DabService
+import org.example.radio.dab.WelleDabBackend
+import org.example.radio.dab.dabChannelForFrequency
+import org.example.radio.marine.AisDestinationResolver
+import org.example.radio.marine.AisVesselStore
+import org.example.radio.marine.GeoPoint
+import org.example.radio.marine.NoOpAisVesselStore
+import org.example.radio.marine.parseAisVessel
 
 private const val EMERGENCY_CHECK_INTERVAL_MS = 30_000L
 private const val EMERGENCY_CHANNEL_FREQUENCY_MHZ = 156.8
@@ -24,8 +35,14 @@ internal class RadioViewModel(
     private val dabReceiver: DabReceiverBackend = WelleDabBackend(),
     private val backendDispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
     private val emergencyCheckIntervalMs: Long = EMERGENCY_CHECK_INTERVAL_MS,
+    private val vesselStore: AisVesselStore = NoOpAisVesselStore,
 ) : RadioController, AutoCloseable {
-    private val mutableState = mutableStateOf(receiver.snapshot())
+    private val mutableState = mutableStateOf(
+        receiver.snapshot().let { initial ->
+            val saved = vesselStore.load()
+            if (saved.isEmpty()) initial else initial.copy(aisVessels = saved)
+        },
+    )
     private val scope = CoroutineScope(SupervisorJob() + backendDispatcher)
     private var dabDiscoveryJob: Job? = null
     private val spectrumRefreshQueued = AtomicBoolean(false)
@@ -38,6 +55,10 @@ internal class RadioViewModel(
     @Volatile private var closeRequested = false
     @Volatile private var dabPrepared = false
     @Volatile private var closed = false
+
+    init {
+        AisDestinationResolver.preloadInBackground()
+    }
 
     override val state: State<RadioState>
         get() = mutableState
@@ -624,21 +645,23 @@ internal class RadioViewModel(
         enqueueBackend {
             if (closed) return@enqueueBackend
             receiver.setDirectSamplingMode(0)
-            receiver.tune(161.975)
+            receiver.tune(162.000)
             receiver.setModulation(RadioModulation.NARROW_FM)
             receiver.setVolume(0)
             receiver.setTunerGain(42.0)
             receiver.setAudioFilterBypassed(true)
+            receiver.setAisDualChannelSplit(true)
             receiver.setRfBandwidth(25.0)
             receiver.setFrequencyDeviation(2.5)
 
             val current = state.value
             mutableState.value = current.copy(
-                frequencyMHz = 161.975,
+                frequencyMHz = 162.000,
                 modulation = RadioModulation.NARROW_FM,
                 volume = 0,
                 tunerGainDb = 42.0,
                 isAudioFilterBypassed = true,
+                isAisDualChannelSplit = true,
                 rfBandwidthKHz = 25.0,
                 frequencyDeviationKHz = 2.5,
                 isAutoDeviationEnabled = false,
@@ -648,6 +671,14 @@ internal class RadioViewModel(
                 scanMaxMHz = 162.025,
                 selectedSpectrumBandName = "Marine VHF & AIS",
             )
+        }
+    }
+
+    override fun setAisDualChannelSplit(enabled: Boolean) {
+        enqueueBackend {
+            if (closed) return@enqueueBackend
+            receiver.setAisDualChannelSplit(enabled)
+            mutableState.value = state.value.copy(isAisDualChannelSplit = enabled)
         }
     }
 
@@ -850,6 +881,15 @@ internal class RadioViewModel(
         }
     }
 
+    fun saveAisVessels() {
+        vesselStore.save(state.value.aisVessels)
+    }
+
+    fun clearAisVessels() {
+        mutableState.value = state.value.copy(aisVessels = emptyMap())
+        vesselStore.save(emptyMap())
+    }
+
     override fun close() {
         closeAsync()
     }
@@ -857,6 +897,7 @@ internal class RadioViewModel(
     fun closeAsync(onClosed: () -> Unit = {}) {
         if (closed || closeRequested) return
         closeRequested = true
+        saveAisVessels()
         emergencyWatchJob?.cancel()
         emergencyWatchJob = null
         emergencyWatchRequested = false
@@ -1000,22 +1041,39 @@ internal class RadioViewModel(
         )
     }
 
+    private fun appendTrackPoint(existingTrack: List<GeoPoint>, lat: Double, lon: Double): List<GeoPoint> {
+        if (lat == 0.0 && lon == 0.0) return existingTrack
+        val last = existingTrack.lastOrNull()
+        if (last != null &&
+            kotlin.math.abs(last.lat - lat) < 1e-6 &&
+            kotlin.math.abs(last.lon - lon) < 1e-6
+        ) {
+            return existingTrack
+        }
+        val next = existingTrack + GeoPoint(lat, lon)
+        return if (next.size > MAX_VESSEL_TRACK_POINTS) next.takeLast(MAX_VESSEL_TRACK_POINTS) else next
+    }
+
     private fun RadioState.withUiStateFrom(previous: RadioState): RadioState {
         val newVessel = parseAisVessel(aisMessage)
         val updatedVessels = if (newVessel != null) {
             val existing = previous.aisVessels[newVessel.mmsi]
             val merged = if (existing != null) {
+                val updatedTrack = appendTrackPoint(existing.track, newVessel.latitude, newVessel.longitude)
                 if (newVessel.msgType in listOf(1, 2, 3, 18)) {
-                    // 1. Position Report (Type 1, 2, 3, 18): update position, speed, course; preserve static metadata
+                    // 1. Position Report (Type 1, 2, 3, 18): update position, speed, course, navStatus, track; preserve static metadata
                     existing.copy(
                         latitude = if (newVessel.latitude != 0.0) newVessel.latitude else existing.latitude,
                         longitude = if (newVessel.longitude != 0.0) newVessel.longitude else existing.longitude,
                         speedKnots = newVessel.speedKnots,
                         courseDegrees = newVessel.courseDegrees,
                         msgType = newVessel.msgType,
+                        channel = newVessel.channel?.takeIf { it.isNotBlank() } ?: existing.channel,
+                        navStatus = newVessel.navStatus ?: existing.navStatus,
+                        track = updatedTrack,
                     )
                 } else if (newVessel.msgType in listOf(5, 24)) {
-                    // 2. Static Data (Type 5, 24): update vessel name, call sign, ship type, destination, IMO, dimensions, ETA, draught; preserve position
+                    // 2. Static Data (Type 5, 24): update vessel name, call sign, ship type, destination, IMO, dimensions, ETA, draught; preserve position, navStatus & track
                     existing.copy(
                         msgType = newVessel.msgType,
                         vesselName = newVessel.vesselName?.takeIf { it.isNotBlank() } ?: existing.vesselName,
@@ -1029,6 +1087,7 @@ internal class RadioViewModel(
                         draughtMeters = if (newVessel.draughtMeters > 0.0) newVessel.draughtMeters else existing.draughtMeters,
                         dte = newVessel.dte,
                         aisVersion = newVessel.aisVersion,
+                        channel = newVessel.channel?.takeIf { it.isNotBlank() } ?: existing.channel,
                     )
                 } else {
                     existing.copy(
@@ -1041,6 +1100,9 @@ internal class RadioViewModel(
                         callSign = newVessel.callSign?.takeIf { it.isNotBlank() } ?: existing.callSign,
                         shipType = if (newVessel.shipType > 0) newVessel.shipType else existing.shipType,
                         destination = newVessel.destination?.takeIf { it.isNotBlank() } ?: existing.destination,
+                        channel = newVessel.channel?.takeIf { it.isNotBlank() } ?: existing.channel,
+                        navStatus = newVessel.navStatus ?: existing.navStatus,
+                        track = updatedTrack,
                     )
                 }
             } else {
@@ -1057,6 +1119,7 @@ internal class RadioViewModel(
             isAutoDeviationEnabled = previous.isAutoDeviationEnabled,
             isAutoRfBandwidthEnabled = previous.isAutoRfBandwidthEnabled,
             isAudioFilterBypassed = previous.isAudioFilterBypassed,
+            isAisDualChannelSplit = previous.isAisDualChannelSplit,
             tunerGainDb = previous.tunerGainDb,
             directSamplingMode = previous.directSamplingMode,
             aisVessels = updatedVessels,
@@ -1099,5 +1162,6 @@ internal class RadioViewModel(
         const val DAB_DISCOVERY_POLL_MILLIS = 200L
         const val DAB_DISCOVERY_TIMEOUT_NANOS = 15_000_000_000L
         const val DAB_DISCOVERY_QUIET_NANOS = 1_000_000_000L
+        const val MAX_VESSEL_TRACK_POINTS = 500
     }
 }

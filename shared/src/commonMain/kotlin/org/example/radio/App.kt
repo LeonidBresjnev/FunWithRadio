@@ -15,18 +15,22 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.delay
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.time.Duration.Companion.milliseconds
+import org.example.radio.dab.DAB_BAND_III_CHANNELS
+import org.example.radio.marine.AisDestinationResolver
+import org.example.radio.marine.GoogleMapsAisTab
+import org.example.radio.marine.MapComposeAisTab
+import org.example.radio.marine.NavigationalStatus
+import org.example.radio.marine.getShipTypeDescription
 
 @Composable
 fun App(controller: RadioController) {
@@ -705,8 +709,44 @@ fun App(controller: RadioController) {
                                 }
                             }
                         }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    "Dual-Channel AIS Split (Carrier \u00B125 kHz)",
+                                    style = MaterialTheme.typography.labelMedium,
+                                )
+                                val lowerMHz = frequencyLabel(state.frequencyMHz - 0.025)
+                                val upperMHz = frequencyLabel(state.frequencyMHz + 0.025)
+                                Text(
+                                    if (state.isAisDualChannelSplit) {
+                                        "Active: receiving $lowerMHz (\u221225 kHz / AIS 1) & $upperMHz (+25 kHz / AIS 2) simultaneously"
+                                    } else {
+                                        "Off: receiving single channel at ${frequencyLabel(state.frequencyMHz)} MHz (tune to 162.000 MHz & enable for AIS 1 + 2)"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = state.isAisDualChannelSplit,
+                                onCheckedChange = { controller.setAisDualChannelSplit(it) },
+                                enabled = !state.isScanningBand,
+                            )
+                        }
                         Text(
-                            ais ?: if (state.isRunning) "Monitoring GMSK 9600 baud HDLC frames on Marine Channels 87B & 88B…" else "Playback is stopped",
+                            ais ?: if (state.isRunning) {
+                                if (state.isAisDualChannelSplit) {
+                                    "Monitoring dual-channel GMSK 9600 baud HDLC frames at ${frequencyLabel(state.frequencyMHz - 0.025)} & ${frequencyLabel(state.frequencyMHz + 0.025)} MHz…"
+                                } else {
+                                    "Monitoring GMSK 9600 baud HDLC frames on ${frequencyLabel(state.frequencyMHz)} MHz…"
+                                }
+                            } else {
+                                "Playback is stopped"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             maxLines = 1,
                             modifier = Modifier.fillMaxWidth().basicMarquee(),
@@ -715,10 +755,15 @@ fun App(controller: RadioController) {
                 }
                 if (aisVesselsDialogVisible) {
                     var selectedAisTab by remember { mutableStateOf(0) }
-                    val textMeasurer = rememberTextMeasurer()
+                    val locodeLoadedVersion by AisDestinationResolver.loadedVersion
+                    LaunchedEffect(Unit) {
+                        AisDestinationResolver.preloadInBackground()
+                    }
 
                     AlertDialog(
                         onDismissRequest = { aisVesselsDialogVisible = false },
+                        modifier = Modifier.widthIn(min = 660.dp, max = 780.dp),
+                        properties = DialogProperties(usePlatformDefaultWidth = false),
                         title = { Text("Discovered Maritime Vessels (${state.aisVessels.size})") },
                         text = {
                             Column(
@@ -734,26 +779,55 @@ fun App(controller: RadioController) {
                                     Tab(
                                         selected = selectedAisTab == 1,
                                         onClick = { selectedAisTab = 1 },
-                                        text = { Text("Map Plot") },
+                                        text = { Text("Google Map") },
+                                    )
+                                    Tab(
+                                        selected = selectedAisTab == 2,
+                                        onClick = { selectedAisTab = 2 },
+                                        text = { Text("MapComposeMP") },
                                     )
                                 }
 
                                 if (selectedAisTab == 0) {
                                     Column(
-                                        modifier = Modifier.fillMaxWidth().heightIn(max = 340.dp).verticalScroll(rememberScrollState()),
+                                        modifier = Modifier.fillMaxWidth().heightIn(max = 380.dp).verticalScroll(rememberScrollState()),
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         if (state.aisVessels.isEmpty()) {
                                             Text("No AIS vessels discovered yet. Tune to 161.975 MHz or 162.025 MHz in Narrow FM mode to receive vessel position and static reports.")
                                         } else {
                                             state.aisVessels.values.forEach { vessel ->
+                                                val resolvedDestination = remember(vessel.destination, locodeLoadedVersion) {
+                                                    AisDestinationResolver.resolveDestination(vessel.destination)
+                                                }
                                                 Card(modifier = Modifier.fillMaxWidth()) {
                                                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                                        Text(
-                                                            vessel.vesselName?.let { "$it (MMSI ${vessel.mmsi})" } ?: "MMSI: ${vessel.mmsi}",
-                                                            style = MaterialTheme.typography.titleMedium,
-                                                            color = MaterialTheme.colorScheme.primary,
-                                                        )
+                                                        val navStatus = NavigationalStatus.availableStatus(vessel.navStatus)
+                                                        Row(
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                        ) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(10.dp)
+                                                                    .background(
+                                                                        color = NavigationalStatus.colorForCode(vessel.navStatus),
+                                                                        shape = androidx.compose.foundation.shape.CircleShape,
+                                                                    ),
+                                                            )
+                                                            Text(
+                                                                vessel.vesselName?.let { "$it (MMSI ${vessel.mmsi})" } ?: "MMSI: ${vessel.mmsi}",
+                                                                style = MaterialTheme.typography.titleMedium,
+                                                                color = MaterialTheme.colorScheme.primary,
+                                                            )
+                                                        }
+                                                        if (navStatus != null) {
+                                                            Text(
+                                                                "Navigational Status: ${navStatus.labelDa}",
+                                                                style = MaterialTheme.typography.bodyMedium,
+                                                                color = navStatus.markerColor,
+                                                            )
+                                                        }
                                                         if (vessel.imoNumber > 0L || vessel.callSign != null) {
                                                             Text(
                                                                 "IMO: ${if (vessel.imoNumber > 0L) vessel.imoNumber else "—"}${vessel.callSign?.let { " | Call: $it" }.orEmpty()}",
@@ -769,9 +843,9 @@ fun App(controller: RadioController) {
                                                         if (vessel.dimensionString != null) {
                                                             Text("Dimensions (Bow x Stern x Port x Stbd): ${vessel.dimensionString}", style = MaterialTheme.typography.bodyMedium)
                                                         }
-                                                        if (vessel.destination != null || vessel.etaString != null) {
+                                                        if (resolvedDestination != null || vessel.etaString != null) {
                                                             Text(
-                                                                "Destination: ${vessel.destination ?: "—"}${vessel.etaString?.let { " (ETA: $it)" }.orEmpty()}${if (vessel.draughtMeters > 0.0) " | Draught: ${vessel.draughtMeters}m" else ""}",
+                                                                "Destination: ${resolvedDestination ?: "—"}${vessel.etaString?.let { " (ETA: $it)" }.orEmpty()}${if (vessel.draughtMeters > 0.0) " | Draught: ${vessel.draughtMeters}m" else ""}",
                                                                 style = MaterialTheme.typography.bodyMedium,
                                                             )
                                                         }
@@ -781,122 +855,24 @@ fun App(controller: RadioController) {
                                                                 style = MaterialTheme.typography.bodyMedium,
                                                             )
                                                             Text(
-                                                                "Speed: ${vessel.speedKnots} kts | Course: ${vessel.courseDegrees}° | Msg Type ${vessel.msgType}",
+                                                                "Speed: ${vessel.speedKnots} kts | Course: ${vessel.courseDegrees}° | Msg Type ${vessel.msgType}${vessel.channel?.let { " | Ch: $it" }.orEmpty()}",
                                                                 style = MaterialTheme.typography.bodySmall,
                                                             )
                                                         } else {
-                                                            Text("Msg Type ${vessel.msgType} (Static data report)", style = MaterialTheme.typography.bodySmall)
+                                                            Text(
+                                                                "Msg Type ${vessel.msgType} (Static data report)${vessel.channel?.let { " | Ch: $it" }.orEmpty()}",
+                                                                style = MaterialTheme.typography.bodySmall,
+                                                            )
                                                         }
                                                     }
                                                 }
                                             }
                                         }
                                     }
+                                } else if (selectedAisTab == 1) {
+                                    GoogleMapsAisTab(vessels = state.aisVessels.values)
                                 } else {
-                                    val positionedVessels = remember(state.aisVessels) {
-                                        state.aisVessels.values.filter { it.latitude != 0.0 || it.longitude != 0.0 }
-                                    }
-                                    val cphLat = CopenhagenCoastlineData.COPENHAGEN_CENTER_LAT
-                                    val cphLon = CopenhagenCoastlineData.COPENHAGEN_CENTER_LON
-
-                                    val minLat = if (positionedVessels.isNotEmpty()) minOf(positionedVessels.minOf { it.latitude }, cphLat - 0.3) else cphLat - 0.45
-                                    val maxLat = if (positionedVessels.isNotEmpty()) maxOf(positionedVessels.maxOf { it.latitude }, cphLat + 0.3) else cphLat + 0.45
-                                    val minLon = if (positionedVessels.isNotEmpty()) minOf(positionedVessels.minOf { it.longitude }, cphLon - 0.5) else cphLon - 0.8
-                                    val maxLon = if (positionedVessels.isNotEmpty()) maxOf(positionedVessels.maxOf { it.longitude }, cphLon + 0.5) else cphLon + 0.8
-
-                                    val rawLatSpan = (maxLat - minLat).coerceAtLeast(0.4)
-                                    val rawLonSpan = (maxLon - minLon).coerceAtLeast(0.7)
-                                    val centerLat = (minLat + maxLat) / 2.0
-                                    val centerLon = (minLon + maxLon) / 2.0
-
-                                    val latMin = centerLat - rawLatSpan * 0.55
-                                    val latMax = centerLat + rawLatSpan * 0.55
-                                    val lonMin = centerLon - rawLonSpan * 0.55
-                                    val lonMax = centerLon + rawLonSpan * 0.55
-                                    val latSpan = latMax - latMin
-                                    val lonSpan = lonMax - lonMin
-
-                                    Canvas(
-                                        modifier = Modifier.fillMaxWidth().height(360.dp).background(Color(0xFF0D1622)),
-                                    ) {
-                                        // 1. Render Copenhagen Area Coastline Polygons (Zealand, Amager, Skåne, Saltholm, Ven, Peberholm)
-                                        CopenhagenCoastlineData.LANDMASSES.forEach { landmass ->
-                                            if (landmass.points.size >= 3) {
-                                                val polyPath = Path()
-                                                landmass.points.forEachIndexed { idx, pt ->
-                                                    val px = ((pt.lon - lonMin) / lonSpan).toFloat() * size.width
-                                                    val py = (1.0f - ((pt.lat - latMin) / latSpan).toFloat()) * size.height
-                                                    if (idx == 0) polyPath.moveTo(px, py) else polyPath.lineTo(px, py)
-                                                }
-                                                polyPath.close()
-                                                drawPath(polyPath, Color(0xFF1B2430)) // Landmass fill
-                                                drawPath(polyPath, Color(0xFF384D66), style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.2.dp.toPx())) // Coastline border
-                                            }
-                                        }
-
-                                        // 2. Render Öresund Link (Tunnel & Bridge)
-                                        val pKastrup = Offset(((12.65 - lonMin) / lonSpan).toFloat() * size.width, (1.0f - ((55.62 - latMin) / latSpan).toFloat()) * size.height)
-                                        val pPeberholm = Offset(((12.74 - lonMin) / lonSpan).toFloat() * size.width, (1.0f - ((55.59 - latMin) / latSpan).toFloat()) * size.height)
-                                        val pMalmo = Offset(((12.93 - lonMin) / lonSpan).toFloat() * size.width, (1.0f - ((55.58 - latMin) / latSpan).toFloat()) * size.height)
-                                        drawLine(Color(0xFF5A728D), pKastrup, pPeberholm, strokeWidth = 1.5.dp.toPx(), pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
-                                        drawLine(Color(0xFF6E8CAE), pPeberholm, pMalmo, strokeWidth = 2.dp.toPx())
-
-                                        // 3. Render Radar Range Rings
-                                        val radarCenter = Offset(size.width / 2f, size.height / 2f)
-                                        drawCircle(Color(0xFF243345), radius = size.height * 0.45f, center = radarCenter, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx()))
-                                        drawCircle(Color(0xFF243345), radius = size.height * 0.25f, center = radarCenter, style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.dp.toPx()))
-                                        drawLine(Color(0xFF243345), Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), strokeWidth = 1.dp.toPx())
-                                        drawLine(Color(0xFF243345), Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), strokeWidth = 1.dp.toPx())
-
-                                        // 4. Render Live AIS Vessels & Names
-                                        positionedVessels.forEach { vessel ->
-                                            val x = ((vessel.longitude - lonMin) / lonSpan).toFloat() * size.width
-                                            val y = (1.0f - ((vessel.latitude - latMin) / latSpan).toFloat()) * size.height
-                                            val pos = Offset(x, y)
-
-                                            if (vessel.speedKnots > 0.1) {
-                                                val rad = (vessel.courseDegrees - 90.0) * (kotlin.math.PI / 180.0)
-                                                val vectorLen = (vessel.speedKnots.toFloat() * 2.5f).coerceIn(12f, 40f)
-                                                val vectorEnd = Offset(
-                                                    x + vectorLen * kotlin.math.cos(rad).toFloat(),
-                                                    y + vectorLen * kotlin.math.sin(rad).toFloat(),
-                                                )
-                                                drawLine(
-                                                    color = Color(0xFF66D9EF),
-                                                    start = pos,
-                                                    end = vectorEnd,
-                                                    strokeWidth = 2.dp.toPx(),
-                                                )
-                                            }
-
-                                            drawCircle(
-                                                color = Color(0xFFFFC857),
-                                                radius = 6.dp.toPx(),
-                                                center = pos,
-                                            )
-                                            drawCircle(
-                                                color = Color(0xFF0D131A),
-                                                radius = 2.5.dp.toPx(),
-                                                center = pos,
-                                            )
-
-                                            val labelText = vessel.vesselName?.takeIf { it.isNotBlank() } ?: "MMSI ${vessel.mmsi}"
-                                            val textLayoutResult = textMeasurer.measure(
-                                                text = labelText,
-                                                style = TextStyle(
-                                                    color = Color(0xFFFFFFFF),
-                                                    fontSize = 11.sp,
-                                                ),
-                                            )
-                                            drawText(
-                                                textLayoutResult = textLayoutResult,
-                                                topLeft = Offset(
-                                                    x + 10.dp.toPx(),
-                                                    y - (textLayoutResult.size.height / 2f),
-                                                ),
-                                            )
-                                        }
-                                    }
+                                    MapComposeAisTab(vessels = state.aisVessels.values)
                                 }
                             }
                         },

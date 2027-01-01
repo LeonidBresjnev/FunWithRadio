@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -114,6 +115,13 @@ bool RtlSdrDevice::start(double frequencyMHz, int volume, std::string& error, bo
     nfmDecimator_.reset();
     rdsDecoder_.reset();
     aisDecoder_.reset();
+    aisDecoderUpper_.reset();
+    {
+        std::lock_guard<std::mutex> lock(aisReportMutex_);
+        lastAisReport_.clear();
+        nextAisFromUpper_ = false;
+    }
+    updateAisChannelLabels();
     aisResetGenerationSeen_ = aisResetGeneration_.load(std::memory_order_acquire);
     try {
         std::clog << "VHF: starting sample capture" << std::endl;
@@ -470,12 +478,56 @@ bool RtlSdrDevice::captureActive() const {
            !captureEnded_.load(std::memory_order_acquire);
 }
 
+void RtlSdrDevice::setAisDualChannelSplit(bool enabled) {
+    if (aisDualChannelSplit_.exchange(enabled, std::memory_order_acq_rel) != enabled) {
+        updateAisChannelLabels();
+        aisResetGeneration_.fetch_add(1, std::memory_order_acq_rel);
+    }
+}
+
+void RtlSdrDevice::updateAisChannelLabels() {
+    const double centerMHz = centerFrequencyMHz_.load(std::memory_order_acquire);
+    const bool dualSplit = aisDualChannelSplit_.load(std::memory_order_acquire);
+    auto formatLabel = [](double freqMHz, const char* offsetSuffix) {
+        if (std::abs(freqMHz - 161.975) <= 0.010) return std::string("AIS 1 (161.975 MHz)");
+        if (std::abs(freqMHz - 162.025) <= 0.010) return std::string("AIS 2 (162.025 MHz)");
+        std::ostringstream ss;
+        ss << std::fixed << std::setprecision(3) << freqMHz << " MHz";
+        if (offsetSuffix != nullptr) ss << " (" << offsetSuffix << ")";
+        return ss.str();
+    };
+    if (dualSplit) {
+        aisDecoder_.setChannelLabel(formatLabel(centerMHz - 0.025, "-25 kHz"));
+        aisDecoderUpper_.setChannelLabel(formatLabel(centerMHz + 0.025, "+25 kHz"));
+    } else {
+        aisDecoder_.setChannelLabel(formatLabel(centerMHz, nullptr));
+        aisDecoderUpper_.setChannelLabel("");
+    }
+}
+
 std::string RtlSdrDevice::rdsText() const {
     return rdsDecoder_.text();
 }
 
 std::string RtlSdrDevice::aisText() const {
-    return aisDecoder_.formattedReport();
+    std::lock_guard<std::mutex> lock(aisReportMutex_);
+    std::string report;
+    if (aisDualChannelSplit_.load(std::memory_order_acquire)) {
+        // Round-robin drain both lower (-25 kHz) and upper (+25 kHz) channels fairly
+        const bool firstUpper = nextAisFromUpper_;
+        const bool popped = firstUpper
+            ? (aisDecoderUpper_.popPendingReport(report) || aisDecoder_.popPendingReport(report))
+            : (aisDecoder_.popPendingReport(report) || aisDecoderUpper_.popPendingReport(report));
+        if (popped) {
+            nextAisFromUpper_ = !firstUpper;
+            lastAisReport_ = report;
+        }
+        return lastAisReport_;
+    }
+    if (aisDecoder_.popPendingReport(report)) {
+        lastAisReport_ = report;
+    }
+    return lastAisReport_;
 }
 
 bool RtlSdrDevice::spectrumSnapshot(SpectrumSnapshot& snapshot) const {
@@ -754,6 +806,8 @@ void RtlSdrDevice::processSamples(const unsigned char* samples, unsigned int len
     if (aisResetGen != aisResetGenerationSeen_) {
         nfmDecimator_.reset();
         aisDecoder_.reset();
+        aisDecoderUpper_.reset();
+        updateAisChannelLabels();
         aisResetGenerationSeen_ = aisResetGen;
     }
 
@@ -812,6 +866,7 @@ void RtlSdrDevice::processSamples(const unsigned char* samples, unsigned int len
     if (modulation == 2) {
         // Narrow FM & AIS: decimate and channel-filter complex IQ (2.4 MSPS -> 240 kSPS -> 48 kSPS)
         // BEFORE the nonlinear FM discriminator to gain >20 dB SNR and reject adjacent channels.
+        const bool dualSplit = aisDualChannelSplit_.load(std::memory_order_relaxed);
         for (unsigned int index = 0; index + 1 < length; index += 2) {
             const float rawI = (static_cast<float>(samples[index]) - 127.5f) / 127.5f;
             const float rawQ = (static_cast<float>(samples[index + 1]) - 127.5f) / 127.5f;
@@ -821,11 +876,24 @@ void RtlSdrDevice::processSamples(const unsigned char* samples, unsigned int len
             const float qUnfiltered = rawQ - dcQ_;
 
             float audioInstFreqHz = 0.0f;
-            float aisInstFreqHz = 0.0f;
-            if (nfmDecimator_.processSample(iUnfiltered, qUnfiltered, audioInstFreqHz, aisInstFreqHz)) {
-                // Dedicated linear-phase AIS GMSK branch (independent of audio filter/volume/deviation)
-                aisDecoder_.processSample(aisInstFreqHz);
+            bool sampleReady = false;
+            if (dualSplit) {
+                float aisLowerHz = 0.0f;
+                float aisUpperHz = 0.0f;
+                if (nfmDecimator_.processSampleDualAis(iUnfiltered, qUnfiltered, audioInstFreqHz, aisLowerHz, aisUpperHz)) {
+                    aisDecoder_.processSample(aisLowerHz);
+                    aisDecoderUpper_.processSample(aisUpperHz);
+                    sampleReady = true;
+                }
+            } else {
+                float aisInstFreqHz = 0.0f;
+                if (nfmDecimator_.processSample(iUnfiltered, qUnfiltered, audioInstFreqHz, aisInstFreqHz)) {
+                    aisDecoder_.processSample(aisInstFreqHz);
+                    sampleReady = true;
+                }
+            }
 
+            if (sampleReady) {
                 // User NFM audio branch
                 float processedSample = audioInstFreqHz / static_cast<float>(deviationHz);
                 if (!audioFilterBypassed) {

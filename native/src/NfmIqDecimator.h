@@ -12,9 +12,10 @@ namespace radio {
 // Multi-stage pre-demodulation complex IQ decimator and channel filter for Narrow FM & AIS:
 //   2.4 MSPS -> (3rd-order exact int64 CIC, R=10) -> 240 kSPS
 //            -> (55-tap Blackman linear-phase FIR, R=5, fc=16 kHz) -> 48 kSPS
-//   At 48 kSPS:
-//     - Dedicated AIS branch: 31-tap linear-phase FIR (fc=11.5 kHz, 23 kHz RF BW) + FM discriminator (Hz)
-//     - User audio NFM branch: configurable complex RF channel filter + FM discriminator (Hz)
+//   Supports both:
+//     - Single-channel mode: center carrier (0 Hz) AIS branch + user audio NFM branch
+//     - Dual-channel AIS split mode: exact ±25 kHz NCO shift at 240 kSPS into two parallel
+//       independent AIS branches (carrier - 25 kHz for AIS 1 & carrier + 25 kHz for AIS 2)
 class NfmIqDecimator {
 public:
     static constexpr double kInputSampleRate = 2'400'000.0;
@@ -26,6 +27,7 @@ public:
     NfmIqDecimator() {
         designBlackmanLowPass(stage2Taps_, 16'000.0, kMidSampleRate);
         designHannLowPass(aisTaps_, 11'500.0, kOutputSampleRate);
+        initNco25k();
         setAudioRfBandwidthHz(15'000.0);
         reset();
     }
@@ -48,29 +50,177 @@ public:
         combI1_ = combI2_ = combI3_ = 0;
         combQ1_ = combQ2_ = combQ3_ = 0;
         cicCount_ = 0;
-
-        stage2BufI_.fill(0.0f);
-        stage2BufQ_.fill(0.0f);
-        stage2Pos_ = 0;
         firCount_ = 0;
+        ncoIndex_ = 0;
 
-        aisBufI_.fill(0.0f);
-        aisBufQ_.fill(0.0f);
-        aisPos_ = 0;
+        centerBranch_.reset();
+        lowerBranch_.reset();
+        upperBranch_.reset();
 
         audioRfI1_.reset();
         audioRfI2_.reset();
         audioRfQ1_.reset();
         audioRfQ2_.reset();
 
-        prevAisI_ = prevAisQ_ = 0.0f;
         prevAudioI_ = prevAudioQ_ = 0.0f;
-        hasPrev48_ = false;
+        hasPrevAudio_ = false;
     }
 
-    // Feed one 2.4 MSPS DC-removed complex IQ sample.
-    // Returns true every 50 input samples (at 48 kSPS), populating audioInstFreqHz and aisInstFreqHz in Hz.
+    // Single-channel mode: feeds 0 Hz (tuned carrier) to both audio and AIS.
+    // Returns true every 50 input samples (48 kSPS).
     bool processSample(float iSample, float qSample, float& audioInstFreqHz, float& aisInstFreqHz) {
+        float i240 = 0.0f, q240 = 0.0f;
+        if (!stepCicTo240k(iSample, qSample, i240, q240)) {
+            return false;
+        }
+
+        centerBranch_.push240(i240, q240);
+        if (++firCount_ < kFirDecimation) {
+            return false;
+        }
+        firCount_ = 0;
+
+        float i48 = 0.0f, q48 = 0.0f;
+        aisInstFreqHz = centerBranch_.evaluate48(stage2Taps_, aisTaps_, i48, q48);
+        audioInstFreqHz = demodAudio48(i48, q48);
+        return true;
+    }
+
+    // Dual-channel split mode: splits 240 kSPS IQ into (carrier - 25 kHz) and (carrier + 25 kHz)
+    // using an exact drift-free 48-entry LUT (25 kHz / 240 kHz = 5/48), while still demodulating
+    // center carrier audio. Returns true every 50 input samples (48 kSPS).
+    bool processSampleDualAis(
+        float iSample,
+        float qSample,
+        float& audioInstFreqHz,
+        float& aisLowerInstFreqHz,
+        float& aisUpperInstFreqHz)
+    {
+        float i240 = 0.0f, q240 = 0.0f;
+        if (!stepCicTo240k(iSample, qSample, i240, q240)) {
+            return false;
+        }
+
+        const float c = ncoCos_[ncoIndex_];
+        const float s = ncoSin_[ncoIndex_];
+        ncoIndex_ = (ncoIndex_ + 1) % kNcoTableSize;
+
+        // Lower channel (carrier - 25 kHz, e.g. AIS 1 at 161.975 when carrier = 162.000):
+        // shift -25 kHz up to 0 Hz by multiplying by exp(+j*theta) = c + j*s
+        const float iLower = i240 * c - q240 * s;
+        const float qLower = i240 * s + q240 * c;
+
+        // Upper channel (carrier + 25 kHz, e.g. AIS 2 at 162.025 when carrier = 162.000):
+        // shift +25 kHz down to 0 Hz by multiplying by exp(-j*theta) = c - j*s
+        const float iUpper = i240 * c + q240 * s;
+        const float qUpper = q240 * c - i240 * s;
+
+        centerBranch_.push240(i240, q240);
+        lowerBranch_.push240(iLower, qLower);
+        upperBranch_.push240(iUpper, qUpper);
+
+        if (++firCount_ < kFirDecimation) {
+            return false;
+        }
+        firCount_ = 0;
+
+        float i48Center = 0.0f, q48Center = 0.0f;
+        centerBranch_.decimateTo48(stage2Taps_, i48Center, q48Center);
+        audioInstFreqHz = demodAudio48(i48Center, q48Center);
+
+        float i48Unused = 0.0f, q48Unused = 0.0f;
+        aisLowerInstFreqHz = lowerBranch_.evaluate48(stage2Taps_, aisTaps_, i48Unused, q48Unused);
+        aisUpperInstFreqHz = upperBranch_.evaluate48(stage2Taps_, aisTaps_, i48Unused, q48Unused);
+        return true;
+    }
+
+private:
+    static constexpr size_t kStage2Taps = 55;
+    static constexpr size_t kAisTaps = 31;
+    static constexpr size_t kNcoTableSize = 48; // 25,000 / 240,000 = 5 / 48 exact period
+    static constexpr float kRadToHz = static_cast<float>(kOutputSampleRate / (2.0 * 3.14159265358979323846));
+
+    struct ChannelBranch {
+        std::array<float, kStage2Taps> stage2BufI{};
+        std::array<float, kStage2Taps> stage2BufQ{};
+        size_t stage2Pos{0};
+
+        std::array<float, kAisTaps> aisBufI{};
+        std::array<float, kAisTaps> aisBufQ{};
+        size_t aisPos{0};
+
+        float prevI{0.0f};
+        float prevQ{0.0f};
+        bool hasPrev{false};
+
+        void reset() {
+            stage2BufI.fill(0.0f);
+            stage2BufQ.fill(0.0f);
+            stage2Pos = 0;
+            aisBufI.fill(0.0f);
+            aisBufQ.fill(0.0f);
+            aisPos = 0;
+            prevI = prevQ = 0.0f;
+            hasPrev = false;
+        }
+
+        void push240(float i240, float q240) {
+            stage2Pos = (stage2Pos + 1) % kStage2Taps;
+            stage2BufI[stage2Pos] = i240;
+            stage2BufQ[stage2Pos] = q240;
+        }
+
+        void decimateTo48(const std::array<float, kStage2Taps>& stage2Taps, float& i48, float& q48) const {
+            float accI = 0.0f;
+            float accQ = 0.0f;
+            size_t idx = stage2Pos;
+            for (size_t k = 0; k < kStage2Taps; ++k) {
+                const float h = stage2Taps[k];
+                accI += h * stage2BufI[idx];
+                accQ += h * stage2BufQ[idx];
+                idx = (idx == 0) ? (kStage2Taps - 1) : (idx - 1);
+            }
+            i48 = accI;
+            q48 = accQ;
+        }
+
+        float evaluate48(
+            const std::array<float, kStage2Taps>& stage2Taps,
+            const std::array<float, kAisTaps>& aisTaps,
+            float& i48Out,
+            float& q48Out)
+        {
+            decimateTo48(stage2Taps, i48Out, q48Out);
+
+            aisPos = (aisPos + 1) % kAisTaps;
+            aisBufI[aisPos] = i48Out;
+            aisBufQ[aisPos] = q48Out;
+
+            float iAis = 0.0f;
+            float qAis = 0.0f;
+            size_t aIdx = aisPos;
+            for (size_t k = 0; k < kAisTaps; ++k) {
+                const float h = aisTaps[k];
+                iAis += h * aisBufI[aIdx];
+                qAis += h * aisBufQ[aIdx];
+                aIdx = (aIdx == 0) ? (kAisTaps - 1) : (aIdx - 1);
+            }
+
+            float instFreqHz = 0.0f;
+            if (hasPrev) {
+                const float cross = prevI * qAis - prevQ * iAis;
+                const float dot = prevI * iAis + prevQ * qAis;
+                instFreqHz = std::atan2(cross, dot) * kRadToHz;
+            } else {
+                hasPrev = true;
+            }
+            prevI = iAis;
+            prevQ = qAis;
+            return instFreqHz;
+        }
+    };
+
+    bool stepCicTo240k(float iSample, float qSample, float& i240, float& q240) {
         constexpr double kCicScale = 1048576.0; // 2^20 fixed-point fractional precision
         constexpr double kCicInvGain = 1.0 / (1000.0 * kCicScale); // R^N = 10^3 = 1000
 
@@ -90,7 +240,6 @@ public:
         }
         cicCount_ = 0;
 
-        // 240 kSPS comb stages
         const int64_t c1I = intI3_ - combI1_; combI1_ = intI3_;
         const int64_t c2I = c1I - combI2_;    combI2_ = c1I;
         const int64_t c3I = c2I - combI3_;    combI3_ = c2I;
@@ -99,74 +248,35 @@ public:
         const int64_t c2Q = c1Q - combQ2_;    combQ2_ = c1Q;
         const int64_t c3Q = c2Q - combQ3_;    combQ3_ = c2Q;
 
-        const float i240 = static_cast<float>(static_cast<double>(c3I) * kCicInvGain);
-        const float q240 = static_cast<float>(static_cast<double>(c3Q) * kCicInvGain);
-
-        // Push into Stage 2 circular buffer at 240 kSPS
-        stage2BufI_[stage2Pos_] = i240;
-        stage2BufQ_[stage2Pos_] = q240;
-
-        if (++firCount_ < kFirDecimation) {
-            stage2Pos_ = (stage2Pos_ + 1) % kStage2Taps;
-            return false;
-        }
-        firCount_ = 0;
-
-        // Evaluate 55-tap linear-phase FIR once every 5 samples -> 48 kSPS complex IQ
-        float i48 = 0.0f;
-        float q48 = 0.0f;
-        size_t idx = stage2Pos_;
-        for (size_t k = 0; k < kStage2Taps; ++k) {
-            const float h = stage2Taps_[k];
-            i48 += h * stage2BufI_[idx];
-            q48 += h * stage2BufQ_[idx];
-            idx = (idx == 0) ? (kStage2Taps - 1) : (idx - 1);
-        }
-        stage2Pos_ = (stage2Pos_ + 1) % kStage2Taps;
-
-        // Stage 3A: Dedicated linear-phase AIS complex channel filter (fc = 11.5 kHz, 23 kHz RF BW)
-        aisBufI_[aisPos_] = i48;
-        aisBufQ_[aisPos_] = q48;
-        float iAis = 0.0f;
-        float qAis = 0.0f;
-        size_t aIdx = aisPos_;
-        for (size_t k = 0; k < kAisTaps; ++k) {
-            const float h = aisTaps_[k];
-            iAis += h * aisBufI_[aIdx];
-            qAis += h * aisBufQ_[aIdx];
-            aIdx = (aIdx == 0) ? (kAisTaps - 1) : (aIdx - 1);
-        }
-        aisPos_ = (aisPos_ + 1) % kAisTaps;
-
-        // Stage 3B: Configurable 4th-order Butterworth complex channel filter for user audio NFM
-        const float iAud = audioRfI2_.process(audioRfI1_.process(i48));
-        const float qAud = audioRfQ2_.process(audioRfQ1_.process(q48));
-
-        constexpr float kRadToHz = static_cast<float>(kOutputSampleRate / (2.0 * 3.14159265358979323846));
-        if (hasPrev48_) {
-            const float aisCross = prevAisI_ * qAis - prevAisQ_ * iAis;
-            const float aisDot   = prevAisI_ * iAis + prevAisQ_ * qAis;
-            aisInstFreqHz = std::atan2(aisCross, aisDot) * kRadToHz;
-
-            const float audCross = prevAudioI_ * qAud - prevAudioQ_ * iAud;
-            const float audDot   = prevAudioI_ * iAud + prevAudioQ_ * qAud;
-            audioInstFreqHz = std::atan2(audCross, audDot) * kRadToHz;
-        } else {
-            aisInstFreqHz = 0.0f;
-            audioInstFreqHz = 0.0f;
-            hasPrev48_ = true;
-        }
-
-        prevAisI_ = iAis;
-        prevAisQ_ = qAis;
-        prevAudioI_ = iAud;
-        prevAudioQ_ = qAud;
+        i240 = static_cast<float>(static_cast<double>(c3I) * kCicInvGain);
+        q240 = static_cast<float>(static_cast<double>(c3Q) * kCicInvGain);
         return true;
     }
 
-private:
-    static constexpr size_t kStage2Taps = 55;
-    static constexpr size_t kAisTaps = 31;
+    float demodAudio48(float i48, float q48) {
+        const float iAud = audioRfI2_.process(audioRfI1_.process(i48));
+        const float qAud = audioRfQ2_.process(audioRfQ1_.process(q48));
+        float instFreqHz = 0.0f;
+        if (hasPrevAudio_) {
+            const float cross = prevAudioI_ * qAud - prevAudioQ_ * iAud;
+            const float dot = prevAudioI_ * iAud + prevAudioQ_ * qAud;
+            instFreqHz = std::atan2(cross, dot) * kRadToHz;
+        } else {
+            hasPrevAudio_ = true;
+        }
+        prevAudioI_ = iAud;
+        prevAudioQ_ = qAud;
+        return instFreqHz;
+    }
+
+    void initNco25k() {
+        constexpr double kPi = 3.14159265358979323846;
+        for (size_t k = 0; k < kNcoTableSize; ++k) {
+            const double theta = 2.0 * kPi * 5.0 * static_cast<double>(k) / static_cast<double>(kNcoTableSize);
+            ncoCos_[k] = static_cast<float>(std::cos(theta));
+            ncoSin_[k] = static_cast<float>(std::sin(theta));
+        }
+    }
 
     template <size_t N>
     static void designBlackmanLowPass(std::array<float, N>& taps, double cutoffHz, double sampleRateHz) {
@@ -213,24 +323,24 @@ private:
     int64_t combI1_{0}, combI2_{0}, combI3_{0};
     int64_t combQ1_{0}, combQ2_{0}, combQ3_{0};
     unsigned int cicCount_{0};
-
-    std::array<float, kStage2Taps> stage2Taps_{};
-    std::array<float, kStage2Taps> stage2BufI_{};
-    std::array<float, kStage2Taps> stage2BufQ_{};
-    size_t stage2Pos_{0};
     unsigned int firCount_{0};
 
+    std::array<float, kNcoTableSize> ncoCos_{};
+    std::array<float, kNcoTableSize> ncoSin_{};
+    size_t ncoIndex_{0};
+
+    std::array<float, kStage2Taps> stage2Taps_{};
     std::array<float, kAisTaps> aisTaps_{};
-    std::array<float, kAisTaps> aisBufI_{};
-    std::array<float, kAisTaps> aisBufQ_{};
-    size_t aisPos_{0};
+
+    ChannelBranch centerBranch_;
+    ChannelBranch lowerBranch_;
+    ChannelBranch upperBranch_;
 
     BiquadSection audioRfI1_, audioRfI2_;
     BiquadSection audioRfQ1_, audioRfQ2_;
 
-    float prevAisI_{0.0f}, prevAisQ_{0.0f};
     float prevAudioI_{0.0f}, prevAudioQ_{0.0f};
-    bool hasPrev48_{false};
+    bool hasPrevAudio_{false};
 };
 
 } // namespace radio

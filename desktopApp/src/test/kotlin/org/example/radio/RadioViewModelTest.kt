@@ -8,6 +8,15 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import org.example.radio.dab.DabEnsemble
+import org.example.radio.dab.DabReceiverBackend
+import org.example.radio.dab.DabService
+import org.example.radio.dab.WelleDabBackend
+import org.example.radio.marine.AisDestinationResolver
+import org.example.radio.marine.GeoPoint
+import org.example.radio.marine.JsonAisVesselStore
+import org.example.radio.marine.NavigationalStatus
+import org.example.radio.marine.parseAisVessel
 
 class RadioViewModelTest {
     @Test
@@ -909,7 +918,7 @@ class RadioViewModelTest {
 
     @Test
     fun parseAisVesselHandlesJniSlashDelimiters() {
-        val jniStaticMsg = "[AIS TYPE 5 STATIC] MMSI: 219012345 / Ver: 0 / IMO: 9321483 / Name: MAERSK COPENHAGEN / Call: OUJD2 / Type: 70 / Dim: 200x100x20x20m / EPFD: 1 / ETA: 12-31 18:30 / Draught: 11.5m / Dest: COPENHAGEN / DTE: 0 / Msg Type 5"
+        val jniStaticMsg = "[AIS TYPE 5 STATIC] MMSI: 219012345 / Ver: 0 / IMO: 9321483 / Name: MAERSK COPENHAGEN / Call: OUJD2 / Type: 70 / Dim: 200x100x20x20m / EPFD: 1 / ETA: 12-31 18:30 / Draught: 11.5m / Dest: COPENHAGEN / DTE: 0 / Msg Type 5 / Ch: AIS 2 (162.025 MHz)"
         val vessel = parseAisVessel(jniStaticMsg)!!
         assertEquals(219012345L, vessel.mmsi)
         assertEquals(5, vessel.msgType)
@@ -922,6 +931,116 @@ class RadioViewModelTest {
         assertEquals("12-31 18:30", vessel.etaString)
         assertEquals(11.5, vessel.draughtMeters, 0.001)
         assertEquals("COPENHAGEN", vessel.destination)
+        assertEquals("AIS 2 (162.025 MHz)", vessel.channel)
+
+        val posMsg = "[AIS DECODED] MMSI: 244670316 / Pos: 51.8948°N, 4.3793°E / Speed: 12.4 kts / Course: 184.5° / Type 1 / Ch: AIS 1 (161.975 MHz)"
+        val posVessel = parseAisVessel(posMsg)!!
+        assertEquals("AIS 1 (161.975 MHz)", posVessel.channel)
+        assertEquals(listOf(GeoPoint(51.8948, 4.3793)), posVessel.track)
+    }
+
+    @Test
+    fun viewModelTracksVesselMovementAndResolvesLongearthDestination() {
+        kotlinx.coroutines.runBlocking {
+            AisDestinationResolver.ensureLoaded()
+        }
+        val receiver = FakeReceiver()
+        val viewModel = RadioViewModel(receiver)
+        try {
+            receiver.setRunning(true)
+            viewModel.start()
+
+            // First position fix for LONGEARTH
+            receiver.currentStateForTest = receiver.snapshot().copy(
+                isRunning = true,
+                aisMessage = "[AIS DECODED] MMSI: 244637000 / Pos: 55.6500°N, 12.6000°E / Speed: 11.2 kts / Course: 45.0° / Type 1 / Ch: AIS 1 (161.975 MHz)",
+            )
+            viewModel.refreshSpectrum()
+
+            // Duplicate fix (should not duplicate track point)
+            viewModel.refreshSpectrum()
+
+            // Second position fix (vessel moved north-east)
+            receiver.currentStateForTest = receiver.snapshot().copy(
+                isRunning = true,
+                aisMessage = "[AIS DECODED] MMSI: 244637000 / Pos: 55.6700°N, 12.6400°E / Speed: 11.5 kts / Course: 48.0° / Type 1 / Ch: AIS 1 (161.975 MHz)",
+            )
+            viewModel.refreshSpectrum()
+
+            // Type 5 static report for LONGEARTH heading to LVLPX (Latvia - Liepaja)
+            receiver.currentStateForTest = receiver.snapshot().copy(
+                isRunning = true,
+                aisMessage = "[AIS TYPE 5 STATIC] MMSI: 244637000 / Ver: 2 / IMO: 9988114 / Name: LONGEARTH / Call: PGXN / Type: 70 / Dim: 20x110x10x6m / EPFD: 1 / ETA: 01-02 16:00 / Draught: 4.0m / Dest: LVLPX / DTE: 0 / Msg Type 5 / Ch: AIS 2 (162.025 MHz)",
+            )
+            viewModel.refreshSpectrum()
+
+            val longearth = viewModel.state.value.aisVessels[244637000L]!!
+            assertEquals("LONGEARTH", longearth.vesselName)
+            assertEquals("Latvia - Liepaja", longearth.destination)
+            assertEquals(2, longearth.track.size)
+            assertEquals(GeoPoint(55.65, 12.60), longearth.track[0])
+            assertEquals(GeoPoint(55.67, 12.64), longearth.track[1])
+        } finally {
+            viewModel.close()
+        }
+    }
+
+    @Test
+    fun vesselsSerializeOnCloseAndReloadOnNextStartupWithNavStatusAndTracks() {
+        kotlinx.coroutines.runBlocking {
+            AisDestinationResolver.ensureLoaded()
+        }
+        val tempFile = java.io.File.createTempFile("ais_vessels_test_", ".json")
+        tempFile.delete()
+        try {
+            val store = JsonAisVesselStore(tempFile)
+            val receiver1 = FakeReceiver()
+            val vm1 = RadioViewModel(receiver1, vesselStore = store)
+            receiver1.setRunning(true)
+            vm1.start()
+
+            receiver1.currentStateForTest = receiver1.snapshot().copy(
+                isRunning = true,
+                aisMessage = "[AIS DECODED] MMSI: 244637000 / Pos: 55.6500°N, 12.6000°E / Speed: 11.2 kts / Course: 45.0° / NavStatus: 0 / Type 1 / Ch: AIS 1 (161.975 MHz)",
+            )
+            vm1.refreshSpectrum()
+
+            receiver1.currentStateForTest = receiver1.snapshot().copy(
+                isRunning = true,
+                aisMessage = "[AIS DECODED] MMSI: 244637000 / Pos: 55.6700°N, 12.6400°E / Speed: 11.5 kts / Course: 48.0° / NavStatus: 0 / Type 1 / Ch: AIS 1 (161.975 MHz)",
+            )
+            vm1.refreshSpectrum()
+
+            receiver1.currentStateForTest = receiver1.snapshot().copy(
+                isRunning = true,
+                aisMessage = "[AIS TYPE 5 STATIC] MMSI: 244637000 / Ver: 2 / IMO: 9988114 / Name: LONGEARTH / Call: PGXN / Type: 70 / Dim: 20x110x10x6m / EPFD: 1 / ETA: 01-02 16:00 / Draught: 4.0m / Dest: LVLPX / DTE: 0 / Msg Type 5 / Ch: AIS 2 (162.025 MHz)",
+            )
+            vm1.refreshSpectrum()
+
+            // Closing must serialize all discovered vessels
+            vm1.close()
+            assertTrue(tempFile.isFile && tempFile.length() > 0L)
+
+            // Re-opening with a new RadioViewModel must reload saved vessels including navStatus & track
+            val receiver2 = FakeReceiver()
+            val vm2 = RadioViewModel(receiver2, vesselStore = store)
+            try {
+                val restored = vm2.state.value.aisVessels[244637000L]!!
+                assertEquals("LONGEARTH", restored.vesselName)
+                assertEquals("PGXN", restored.callSign)
+                assertEquals(9988114L, restored.imoNumber)
+                assertEquals("Latvia - Liepaja", restored.destination)
+                assertEquals(0, restored.navStatus)
+                assertEquals(NavigationalStatus.UNDER_WAY_ENGINE, NavigationalStatus.availableStatus(restored.navStatus))
+                assertEquals(2, restored.track.size)
+                assertEquals(GeoPoint(55.65, 12.60), restored.track[0])
+                assertEquals(GeoPoint(55.67, 12.64), restored.track[1])
+            } finally {
+                vm2.close()
+            }
+        } finally {
+            tempFile.delete()
+        }
     }
 
     private fun waitFor(condition: () -> Boolean) {

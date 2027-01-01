@@ -47,6 +47,8 @@ public:
     void setAudioBandwidthKHz(double bandwidthKHz);
     void setAudioFilterBypassed(bool bypassed) { isAudioFilterBypassed_.store(bypassed, std::memory_order_release); }
     bool isAudioFilterBypassed() const { return isAudioFilterBypassed_.load(std::memory_order_acquire); }
+    void setAisDualChannelSplit(bool enabled);
+    bool isAisDualChannelSplit() const { return aisDualChannelSplit_.load(std::memory_order_acquire); }
     void setRfBandwidthKHz(double bandwidthKHz);
     void setFrequencyDeviationKHz(double deviationKHz);
     double autoAudioBandwidthKHz(double frequencyMHz) const;
@@ -81,6 +83,7 @@ private:
     void updateSpectrum(const unsigned char* samples, unsigned int length);
     void updateEmergencyWatch(const std::vector<float>& fullPowerDb, double centerFrequencyMHz,
                               unsigned long long generation);
+    void updateAisChannelLabels();
     bool setFrequencyWithoutEmergencyLock(double frequencyMHz, std::string& error);
     bool restoreEmergencyFrequency(std::string& error);
     void queueAudio(const short* samples, unsigned int count);
@@ -111,6 +114,7 @@ private:
     std::atomic<int> modulation_{0};
     std::atomic<float> audioBandwidthKHz_{15.0f};
     std::atomic<bool> isAudioFilterBypassed_{false};
+    std::atomic<bool> aisDualChannelSplit_{false};
     std::atomic<float> rfBandwidthKHz_{200.0f};
     std::atomic<float> frequencyDeviationKHz_{75.0f};
     std::atomic<unsigned long long> audioFilterGeneration_{0};
@@ -153,6 +157,10 @@ private:
     bool hasPreviousIq_ = false;
     RdsDecoder rdsDecoder_;
     AisDecoder aisDecoder_;
+    AisDecoder aisDecoderUpper_;
+    mutable std::mutex aisReportMutex_;
+    mutable std::string lastAisReport_;
+    mutable bool nextAisFromUpper_ = false;
 };
 
 }

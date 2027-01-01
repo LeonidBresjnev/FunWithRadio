@@ -1,5 +1,8 @@
 package org.example.radio
 
+import org.example.radio.dab.DabService
+import org.example.radio.marine.AisVessel
+
 data class RadioState(
     val isRunning: Boolean = false,
     val isStarting: Boolean = false,
@@ -31,6 +34,7 @@ data class RadioState(
     val emergencyChannelActive: Boolean = false,
     val aisMessage: String? = null,
     val aisVessels: Map<Long, AisVessel> = emptyMap(),
+    val isAisDualChannelSplit: Boolean = false,
     val isAudioFilterBypassed: Boolean = true,
     val tunerGainDb: Double = 42.0,
     val directSamplingMode: Int = 0,

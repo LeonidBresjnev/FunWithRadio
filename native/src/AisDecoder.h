@@ -37,6 +37,7 @@ struct AisPositionReport {
     int spare{0};
 
     bool hasPosition{false};
+    int navStatus{-1};
     double latitude{0.0};
     double longitude{0.0};
     double speedKnots{0.0};
@@ -148,6 +149,25 @@ public:
             }
         }
         return payloadBits;
+    }
+
+    void setChannelLabel(const std::string& label) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        channelLabel_ = label;
+    }
+
+    std::string channelLabel() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return channelLabel_;
+    }
+
+    bool popPendingReport(std::string& out) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pendingReports_.empty()) return false;
+        out = pendingReports_.front();
+        pendingReports_.pop_front();
+        lastFormattedReport_ = out;
+        return true;
     }
 
     std::string formattedReport() const {
@@ -299,15 +319,25 @@ private:
         // Reverse each 8-bit byte from HDLC wire order (LSB-first) to AIS payload order (MSB-first)
         const std::vector<int> payloadBits = wireBitsToPayloadBits(wireBits);
 
+        std::string activeChannel;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            activeChannel = channelLabel_;
+        }
+
         const int rawMsgType = (payloadBits.size() >= 6) ? getUInt(payloadBits, 0, 6) : -1;
         const uint32_t rawMmsi = (payloadBits.size() >= 38) ? static_cast<uint32_t>(getUInt(payloadBits, 8, 30)) : 0;
-        std::clog << "[AIS CRC-OK RAW] msg_type=" << rawMsgType
+        std::clog << "[AIS CRC-OK RAW]";
+        if (!activeChannel.empty()) std::clog << " ch=" << activeChannel << " |";
+        std::clog << " msg_type=" << rawMsgType
                   << " | bits=" << payloadBits.size()
                   << " | mmsi=" << rawMmsi << std::endl;
 
         AisPositionReport report;
         if (!decodePacket(payloadBits, report)) {
-            std::clog << "[AIS PARSE SKIPPED] msg_type=" << rawMsgType
+            std::clog << "[AIS PARSE SKIPPED]";
+            if (!activeChannel.empty()) std::clog << " ch=" << activeChannel << " |";
+            std::clog << " msg_type=" << rawMsgType
                       << " | bits=" << payloadBits.size()
                       << " | mmsi=" << rawMmsi << std::endl;
             return false;
@@ -322,8 +352,11 @@ private:
                    << std::abs(report.longitude) << (report.longitude >= 0 ? "°E" : "°W");
             }
             ss << " | Speed: " << std::fixed << std::setprecision(1) << report.speedKnots << " kts"
-               << " | Course: " << std::fixed << std::setprecision(1) << report.courseDegrees << "°"
-               << " | Type " << report.msgType;
+               << " | Course: " << std::fixed << std::setprecision(1) << report.courseDegrees << "°";
+            if (report.navStatus >= 0 && report.navStatus <= 15) {
+                ss << " | NavStatus: " << report.navStatus;
+            }
+            ss << " | Type " << report.msgType;
         } else if (report.msgType == 4 || report.msgType == 11) {
             ss << "[AIS BASE] MMSI: " << report.mmsi;
             if (report.hasPosition) {
@@ -379,6 +412,10 @@ private:
             ss << "[AIS MSG] Type " << report.msgType << " | MMSI: " << report.mmsi;
         }
 
+        if (!activeChannel.empty()) {
+            ss << " | Ch: " << activeChannel;
+        }
+
         const std::string formatted = ss.str();
         std::clog << formatted << std::endl;
 
@@ -410,6 +447,7 @@ private:
 
         if (report.msgType >= 1 && report.msgType <= 3) {
             if (bits.size() < 168) return false;
+            report.navStatus = getUInt(bits, 38, 4);
             const int rawSog = getUInt(bits, 50, 10);
             report.speedKnots = (rawSog == 1023) ? 0.0 : (rawSog / 10.0);
             const double lon = getInt(bits, 61, 28) / 600000.0;
@@ -571,6 +609,7 @@ private:
     std::vector<int> lastDecodedWireBits_;
 
     mutable std::mutex mutex_;
+    std::string channelLabel_;
     uint64_t decodedPacketCount_{0};
     mutable std::deque<std::string> pendingReports_;
     mutable std::string lastFormattedReport_;

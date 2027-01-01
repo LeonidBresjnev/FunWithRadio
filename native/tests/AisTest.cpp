@@ -315,6 +315,7 @@ int main() {
         if (!require(report.find("MMSI: 244670316") != std::string::npos, "Missing MMSI 244670316")) return 1;
         if (!require(report.find("51.8948°N, 4.3793°E") != std::string::npos, "Wrong position in report: " + report)) return 1;
         if (!require(report.find("Course: 70.6°") != std::string::npos, "Wrong course in report: " + report)) return 1;
+        if (!require(report.find("NavStatus: 15") != std::string::npos, "Missing NavStatus in Type 1 report: " + report)) return 1;
     }
 
     // 3. End-to-end Type 5 Static & Voyage Data (424 payload bits -> 440 wire bits) with +2200 Hz CFO
@@ -411,6 +412,116 @@ int main() {
             }
         }
         if (!require(decoder.decodedPacketCount() == 0, "Pure noise must produce 0 decoded packets")) return 1;
+    }
+
+    // 7. Simultaneous Dual-Channel Split (±25 kHz around 162.000 MHz):
+    //    AIS 1 (-25 kHz + 1800 Hz CFO) AND AIS 2 (+25 kHz - 2100 Hz CFO) overlapping at the exact same time!
+    {
+        std::vector<int> type18Payload(168, 0);
+        setUInt(type18Payload, 0, 6, 18);
+        setUInt(type18Payload, 8, 30, 219055555);
+        setUInt(type18Payload, 46, 10, 84); // 8.4 kts
+        setInt(type18Payload, 57, 28, static_cast<int64_t>(std::llround(12.6123 * 600000.0)));
+        setInt(type18Payload, 85, 27, static_cast<int64_t>(std::llround(55.7012 * 600000.0)));
+        setUInt(type18Payload, 112, 12, 1450); // 145.0 deg
+        const std::vector<int> ais2Wire = encodeHdlcWireBits(type18Payload);
+
+        auto shapeBurst = [](const std::vector<int>& wireBits) {
+            const std::vector<int> nrzi = buildNrziBurst(wireBits);
+            constexpr int kSpb48 = 5;
+            constexpr int kGaussLen = 15;
+            constexpr double kBt = 0.4;
+            const double sigma = std::sqrt(std::log(2.0)) / (2.0 * kPi * kBt) * kSpb48;
+            std::vector<double> gauss(kGaussLen, 0.0);
+            double gSum = 0.0;
+            for (int i = 0; i < kGaussLen; ++i) {
+                const double t = static_cast<double>(i - kGaussLen / 2);
+                gauss[static_cast<size_t>(i)] = std::exp(-0.5 * (t / sigma) * (t / sigma));
+                gSum += gauss[static_cast<size_t>(i)];
+            }
+            for (double& g : gauss) g /= gSum;
+
+            std::vector<double> raw48(nrzi.size() * kSpb48 + 40, 0.0);
+            for (size_t s = 0; s < nrzi.size(); ++s) {
+                for (int k = 0; k < kSpb48; ++k) {
+                    raw48[20 + s * kSpb48 + static_cast<size_t>(k)] = static_cast<double>(nrzi[s]);
+                }
+            }
+            std::vector<double> shaped(raw48.size(), 0.0);
+            for (size_t n = 0; n < raw48.size(); ++n) {
+                double acc = 0.0;
+                for (int k = 0; k < kGaussLen; ++k) {
+                    const int src = static_cast<int>(n) - k + kGaussLen / 2;
+                    if (src >= 0 && src < static_cast<int>(raw48.size())) {
+                        acc += raw48[static_cast<size_t>(src)] * gauss[static_cast<size_t>(k)];
+                    }
+                }
+                shaped[n] = acc;
+            }
+            return shaped;
+        };
+
+        const std::vector<double> shapedAis1 = shapeBurst(type1Wire);
+        const std::vector<double> shapedAis2 = shapeBurst(ais2Wire);
+        const size_t burstLen48 = std::max(shapedAis1.size(), shapedAis2.size());
+
+        radio::NfmIqDecimator decimator;
+        AisDecoder decoderAis1(48000);
+        AisDecoder decoderAis2(48000);
+        decoderAis1.setChannelLabel("AIS 1 (161.975 MHz)");
+        decoderAis2.setChannelLabel("AIS 2 (162.025 MHz)");
+
+        constexpr double kFs = 2'400'000.0;
+        constexpr double kDev = 2400.0;
+        std::normal_distribution<double> awgn(0.0, 0.06);
+        double phase1 = 0.15;
+        double phase2 = 1.92;
+        double dcI = 0.0, dcQ = 0.0;
+
+        auto feedDual = [&](double iSig, double qSig) {
+            // Include a strong hardware DC offset at 0 Hz (162.000 MHz) + wideband noise + 8-bit quantization
+            const double iTotal = iSig + awgn(rng) + 0.08;
+            const double qTotal = qSig + awgn(rng) - 0.07;
+            const uint8_t bI = static_cast<uint8_t>(std::clamp(std::lround(iTotal * 127.5 + 127.5), 0L, 255L));
+            const uint8_t bQ = static_cast<uint8_t>(std::clamp(std::lround(qTotal * 127.5 + 127.5), 0L, 255L));
+            const float rawI = (static_cast<float>(bI) - 127.5f) / 127.5f;
+            const float rawQ = (static_cast<float>(bQ) - 127.5f) / 127.5f;
+            dcI += 0.00002 * (rawI - dcI);
+            dcQ += 0.00002 * (rawQ - dcQ);
+            float audioHz = 0.0f, lowerHz = 0.0f, upperHz = 0.0f;
+            if (decimator.processSampleDualAis(static_cast<float>(rawI - dcI), static_cast<float>(rawQ - dcQ), audioHz, lowerHz, upperHz)) {
+                decoderAis1.processSample(lowerHz);
+                decoderAis2.processSample(upperHz);
+            }
+        };
+
+        for (int i = 0; i < 24'000; ++i) feedDual(0.0, 0.0);
+        for (size_t n = 0; n < burstLen48; ++n) {
+            const double s1a = (n < shapedAis1.size()) ? shapedAis1[n] : 0.0;
+            const double s1b = (n + 1 < shapedAis1.size()) ? shapedAis1[n + 1] : s1a;
+            const double s2a = (n < shapedAis2.size()) ? shapedAis2[n] : 0.0;
+            const double s2b = (n + 1 < shapedAis2.size()) ? shapedAis2[n + 1] : s2a;
+            for (int sub = 0; sub < 50; ++sub) {
+                const double frac = static_cast<double>(sub) / 50.0;
+                const double sym1 = s1a * (1.0 - frac) + s1b * frac;
+                const double sym2 = s2a * (1.0 - frac) + s2b * frac;
+                // AIS 1 at -25 kHz (+1800 Hz CFO) and AIS 2 at +25 kHz (-2100 Hz CFO)
+                phase1 += 2.0 * kPi * (-25'000.0 + 1800.0 + sym1 * kDev) / kFs;
+                phase2 += 2.0 * kPi * (+25'000.0 - 2100.0 + sym2 * kDev) / kFs;
+                const double iSig = 0.14 * std::cos(phase1) + 0.14 * std::cos(phase2);
+                const double qSig = 0.14 * std::sin(phase1) + 0.14 * std::sin(phase2);
+                feedDual(iSig, qSig);
+            }
+        }
+        for (int i = 0; i < 24'000; ++i) feedDual(0.0, 0.0);
+
+        const std::string rep1 = decoderAis1.formattedReport();
+        const std::string rep2 = decoderAis2.formattedReport();
+        std::cout << "Dual AIS 1 -> " << rep1 << "\nDual AIS 2 -> " << rep2 << std::endl;
+        if (!require(decoderAis1.decodedPacketCount() == 1, "Dual split AIS 1 (-25 kHz) must decode exactly 1 packet")) return 1;
+        if (!require(decoderAis2.decodedPacketCount() == 1, "Dual split AIS 2 (+25 kHz) must decode exactly 1 packet")) return 1;
+        if (!require(rep1.find("MMSI: 244670316") != std::string::npos && rep1.find("Ch: AIS 1 (161.975 MHz)") != std::string::npos, "Dual AIS 1 channel/MMSI mismatch")) return 1;
+        if (!require(rep2.find("MMSI: 219055555") != std::string::npos && rep2.find("Ch: AIS 2 (162.025 MHz)") != std::string::npos, "Dual AIS 2 channel/MMSI mismatch")) return 1;
     }
 
     std::cout << "ALL AIS TESTS PASSED!" << std::endl;

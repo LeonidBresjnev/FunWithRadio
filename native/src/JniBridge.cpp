@@ -120,17 +120,17 @@ Java_org_example_radio_NativeRadioReceiver_nativeCreate(JNIEnv*, jobject) {
 }
 
 extern "C" JNIEXPORT jlong JNICALL
-Java_org_example_radio_WelleDabBackend_nativeDabCreate(JNIEnv*, jobject) {
+Java_org_example_radio_dab_WelleDabBackend_nativeDabCreate(JNIEnv*, jobject) {
     return reinterpret_cast<jlong>(new DabSession());
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_example_radio_WelleDabBackend_nativeDabDestroy(JNIEnv*, jobject, jlong handle) {
+Java_org_example_radio_dab_WelleDabBackend_nativeDabDestroy(JNIEnv*, jobject, jlong handle) {
     delete dabSessionFrom(handle);
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_org_example_radio_WelleDabBackend_nativeDabDiscover(JNIEnv* env, jobject, jlong handle,
+Java_org_example_radio_dab_WelleDabBackend_nativeDabDiscover(JNIEnv* env, jobject, jlong handle,
                                                           jstring channelId, jint frequencyHz) {
     DabSession* session = dabSessionFrom(handle);
     if (session == nullptr) {
@@ -148,7 +148,7 @@ Java_org_example_radio_WelleDabBackend_nativeDabDiscover(JNIEnv* env, jobject, j
 }
 
 extern "C" JNIEXPORT jstring JNICALL
-Java_org_example_radio_WelleDabBackend_nativeDabSnapshot(JNIEnv* env, jobject, jlong handle) {
+Java_org_example_radio_dab_WelleDabBackend_nativeDabSnapshot(JNIEnv* env, jobject, jlong handle) {
     DabSession* session = dabSessionFrom(handle);
     if (session == nullptr) {
         throwIllegalState(env, "Embedded DAB decoder is closed");
@@ -160,7 +160,7 @@ Java_org_example_radio_WelleDabBackend_nativeDabSnapshot(JNIEnv* env, jobject, j
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_example_radio_WelleDabBackend_nativeDabPlayService(JNIEnv* env, jobject, jlong handle, jstring serviceId) {
+Java_org_example_radio_dab_WelleDabBackend_nativeDabPlayService(JNIEnv* env, jobject, jlong handle, jstring serviceId) {
     DabSession* session = dabSessionFrom(handle);
     if (session == nullptr) {
         throwIllegalState(env, "Embedded DAB decoder is closed");
@@ -172,7 +172,7 @@ Java_org_example_radio_WelleDabBackend_nativeDabPlayService(JNIEnv* env, jobject
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_example_radio_WelleDabBackend_nativeDabSetVolume(JNIEnv* env, jobject, jlong handle, jint volume) {
+Java_org_example_radio_dab_WelleDabBackend_nativeDabSetVolume(JNIEnv* env, jobject, jlong handle, jint volume) {
     DabSession* session = dabSessionFrom(handle);
     if (session == nullptr) {
         throwIllegalState(env, "Embedded DAB decoder is closed");
@@ -183,7 +183,7 @@ Java_org_example_radio_WelleDabBackend_nativeDabSetVolume(JNIEnv* env, jobject, 
 }
 
 extern "C" JNIEXPORT void JNICALL
-Java_org_example_radio_WelleDabBackend_nativeDabStop(JNIEnv*, jobject, jlong handle) {
+Java_org_example_radio_dab_WelleDabBackend_nativeDabStop(JNIEnv*, jobject, jlong handle) {
     if (DabSession* session = dabSessionFrom(handle)) {
         std::lock_guard<std::mutex> lock(session->mutex);
         session->device.stop();
@@ -422,8 +422,17 @@ Java_org_example_radio_NativeRadioReceiver_nativeSnapshot(JNIEnv* environment, j
     snapshot << (aisText.empty() ? "-" : aisText) << '|'
              << (session->device.isAudioFilterBypassed() ? "true" : "false") << '|'
              << std::fixed << std::setprecision(1) << session->device.tunerGainDb() << '|'
-             << session->device.directSamplingMode();
+             << session->device.directSamplingMode() << '|'
+             << (session->device.isAisDualChannelSplit() ? "true" : "false");
     return newJavaString(environment, snapshot.str());
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_example_radio_NativeRadioReceiver_nativeSetAisDualChannelSplit(JNIEnv*, jobject, jlong handle, jboolean enabled) {
+    if (ReceiverSession* session = sessionFrom(handle)) {
+        std::lock_guard<std::mutex> lock(session->mutex);
+        session->device.setAisDualChannelSplit(enabled == JNI_TRUE);
+    }
 }
 
 extern "C" JNIEXPORT void JNICALL

@@ -11,7 +11,7 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     override fun snapshot(): RadioState {
         ensureOpen()
         val values = nativeSnapshot(handle).split('|')
-        check(values.size == 17) { "Unexpected native receiver state: found ${values.size} items instead of 17" }
+        check(values.size == 18) { "Unexpected native receiver state: found ${values.size} items instead of 18" }
         val running = values[0].toBooleanStrict()
         return RadioState(
             isRunning = running,
@@ -31,6 +31,7 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
             isAudioFilterBypassed = values[14].toBooleanStrict(),
             tunerGainDb = values[15].toDouble(),
             directSamplingMode = values[16].toInt(),
+            isAisDualChannelSplit = values[17].toBooleanStrict(),
         )
     }
 
@@ -78,6 +79,12 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     override fun setAudioFilterBypassed(bypassed: Boolean) {
         ensureOpen()
         nativeSetAudioFilterBypassed(handle, bypassed)
+    }
+
+    @Synchronized
+    override fun setAisDualChannelSplit(enabled: Boolean) {
+        ensureOpen()
+        nativeSetAisDualChannelSplit(handle, enabled)
     }
 
     @Synchronized
@@ -197,6 +204,7 @@ internal class NativeRadioReceiver private constructor() : ReceiverBackend {
     private external fun nativeSetModulation(handle: Long, modulation: Int)
     private external fun nativeSetAudioBandwidth(handle: Long, bandwidthKHz: Double)
     private external fun nativeSetAudioFilterBypassed(handle: Long, bypassed: Boolean)
+    private external fun nativeSetAisDualChannelSplit(handle: Long, enabled: Boolean)
     private external fun nativeSetRfBandwidth(handle: Long, bandwidthKHz: Double)
     private external fun nativeSetFrequencyDeviation(handle: Long, deviationKHz: Double)
     private external fun nativeSetVolume(handle: Long, volume: Int)

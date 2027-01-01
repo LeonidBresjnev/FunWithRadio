@@ -13,6 +13,7 @@ internal interface ReceiverBackend {
     fun probeEmergencyChannel(resumePrevious: Boolean): Boolean = false
     fun setAudioBandwidth(bandwidthKHz: Double)
     fun setAudioFilterBypassed(bypassed: Boolean) = Unit
+    fun setAisDualChannelSplit(enabled: Boolean) = Unit
     fun setRfBandwidth(bandwidthKHz: Double)
     fun setFrequencyDeviation(deviationKHz: Double)
     fun autoAudioBandwidth(): Double?
